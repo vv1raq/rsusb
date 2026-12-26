@@ -1,0 +1,171 @@
+//! Backend abstraction.
+//!
+//! This module is intentionally small. The public API is expressed in terms of
+//! [`crate::UsbDevice`] / [`crate::Interface`] / [`crate::Endpoint`]; backends
+//! only provide handles and raw transfer primitives.
+//!
+//! # Cancellation contract
+//! Implementations MUST make `cancel_all()` best-effort non-blocking and MUST
+//! ensure that pending transfer futures resolve with [`crate::UsbError::Cancelled`]
+//! (or `Disconnected`) rather than hanging forever. Drop of a pipe/handle SHOULD
+//! cancel in-flight transfers.
+
+use crate::control::ControlSetup;
+use crate::descriptors::{DeviceDescriptor, Dir, TransferKind};
+use crate::device::{DeviceId, DeviceInfo};
+use crate::error::Result;
+use crate::hotplug::{DeviceFilter, HotplugEvent};
+use core::future::Future;
+use core::time::Duration;
+
+/// A USB backend capable of enumerating/opening devices and providing hotplug.
+pub trait Backend: Send + Sync + Sized + 'static {
+    /// Open device handle type.
+    type Device: DeviceHandle<Backend = Self>;
+    /// Hotplug watch type.
+    type Hotplug: HotplugWatch;
+
+    /// Enumerate connected devices.
+    fn enumerate(&self) -> impl Future<Output = Result<Vec<DeviceInfo>>> + Send;
+    /// Open a device by id.
+    fn open(&self, id: &DeviceId) -> impl Future<Output = Result<Self::Device>> + Send;
+    /// Start a hotplug watch.
+    fn watch(&self, filters: Vec<DeviceFilter>) -> Result<Self::Hotplug>;
+}
+
+/// A handle to an open USB device (EP0 + configuration).
+pub trait DeviceHandle: Send + Sync + Clone + 'static {
+    /// Backend type.
+    type Backend: Backend<Device = Self>;
+    /// Open interface handle type.
+    type Interface: InterfaceHandle<Backend = Self::Backend>;
+
+    /// Runtime id.
+    fn id(&self) -> &DeviceId;
+    /// Device descriptor snapshot.
+    fn device_descriptor(&self) -> &DeviceDescriptor;
+    /// Full device info snapshot.
+    fn info(&self) -> &DeviceInfo;
+
+    /// Read active configuration value.
+    fn active_configuration(&self) -> impl Future<Output = Result<u8>> + Send;
+    /// Set active configuration.
+    fn set_configuration(&self, configuration: u8) -> impl Future<Output = Result<()>> + Send;
+
+    /// Open/claim an interface with an alternate setting.
+    fn claim_interface(
+        &self,
+        interface: u8,
+        alt_setting: u8,
+    ) -> impl Future<Output = Result<Self::Interface>> + Send;
+
+    /// EP0 IN control transfer.
+    fn control_in(
+        &self,
+        setup: ControlSetup,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send;
+
+    /// EP0 OUT control transfer.
+    fn control_out(
+        &self,
+        setup: ControlSetup,
+        data: &[u8],
+        timeout: Duration,
+    ) -> impl Future<Output = Result<usize>> + Send;
+}
+
+/// A claimed interface handle.
+pub trait InterfaceHandle: Send + Sync + 'static {
+    /// Backend type.
+    type Backend: Backend;
+    /// Bulk IN pipe.
+    type BulkIn: BulkInPipe;
+    /// Bulk OUT pipe.
+    type BulkOut: BulkOutPipe;
+    /// Interrupt IN pipe.
+    type InterruptIn: InterruptInPipe;
+    /// Interrupt OUT pipe.
+    type InterruptOut: InterruptOutPipe;
+
+    /// Interface number.
+    fn number(&self) -> u8;
+    /// Active alt setting.
+    fn alt_setting(&self) -> u8;
+
+    /// Open a bulk IN pipe for an endpoint already validated by core.
+    fn bulk_in(&self, address: u8, max_packet: u16) -> Result<Self::BulkIn>;
+    /// Open a bulk OUT pipe.
+    fn bulk_out(&self, address: u8, max_packet: u16) -> Result<Self::BulkOut>;
+    /// Open an interrupt IN pipe.
+    fn interrupt_in(&self, address: u8, max_packet: u16) -> Result<Self::InterruptIn>;
+    /// Open an interrupt OUT pipe.
+    fn interrupt_out(&self, address: u8, max_packet: u16) -> Result<Self::InterruptOut>;
+
+    /// Clear halt/stall condition.
+    fn clear_halt(&self, address: u8) -> impl Future<Output = Result<()>> + Send;
+    /// Select alternate setting.
+    fn set_alt_setting(&self, alt: u8) -> impl Future<Output = Result<()>> + Send;
+
+    /// Release/close the interface. Called by drop glue.
+    fn release(&self);
+}
+
+/// Bulk IN transfer primitive.
+pub trait BulkInPipe: Send + Sync + 'static {
+    /// Submit a read transfer. The returned buffer is the same buffer, for reuse.
+    fn submit(
+        &self,
+        buf: Vec<u8>,
+        timeout: Duration,
+    ) -> impl Future<Output = (Vec<u8>, Result<usize>)> + Send;
+    /// Cancel all in-flight transfers.
+    fn cancel_all(&self);
+}
+
+/// Bulk OUT transfer primitive.
+pub trait BulkOutPipe: Send + Sync + 'static {
+    /// Submit a write transfer.
+    fn submit(
+        &self,
+        buf: Vec<u8>,
+        timeout: Duration,
+    ) -> impl Future<Output = (Vec<u8>, Result<usize>)> + Send;
+    /// Cancel all in-flight transfers.
+    fn cancel_all(&self);
+}
+
+/// Interrupt IN transfer primitive.
+pub trait InterruptInPipe: Send + Sync + 'static {
+    /// Submit a read transfer.
+    fn submit(
+        &self,
+        buf: Vec<u8>,
+        timeout: Duration,
+    ) -> impl Future<Output = (Vec<u8>, Result<usize>)> + Send;
+    /// Cancel all in-flight transfers.
+    fn cancel_all(&self);
+}
+
+/// Interrupt OUT transfer primitive.
+pub trait InterruptOutPipe: Send + Sync + 'static {
+    /// Submit a write transfer.
+    fn submit(
+        &self,
+        buf: Vec<u8>,
+        timeout: Duration,
+    ) -> impl Future<Output = (Vec<u8>, Result<usize>)> + Send;
+    /// Cancel all in-flight transfers.
+    fn cancel_all(&self);
+}
+
+/// Hotplug watch.
+pub trait HotplugWatch: Send + 'static {
+    /// Receive next event. Returns `None` when the watch is closed.
+    fn next(&mut self) -> impl Future<Output = Option<HotplugEvent>> + Send;
+}
+
+/// Helper for descriptor validation.
+pub fn matches_endpoint(kind: TransferKind, dir: Dir, addr: u8, ep: &crate::descriptors::EndpointDescriptor) -> bool {
+    ep.matches(addr, kind, dir)
+}
