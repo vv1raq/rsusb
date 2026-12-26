@@ -20,7 +20,7 @@ tracing.workspace = true
 bytes.workspace = true
 bitflags.workspace = true
 futures-util.workspace = true
-tokio = { workspace = true, optional = true }
+tokio.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"] }
