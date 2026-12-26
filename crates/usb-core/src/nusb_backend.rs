@@ -394,7 +394,7 @@ impl DeviceHandle for NusbDeviceHandle {
                 }
                 err
             })?;
-            return Ok(data);
+            Ok(data)
         }
         #[cfg(not(any(
             target_os = "linux",
@@ -456,7 +456,7 @@ impl DeviceHandle for NusbDeviceHandle {
                     }
                     err
                 })?;
-            return Ok(len);
+            Ok(len)
         }
         #[cfg(not(any(
             target_os = "linux",
@@ -676,6 +676,7 @@ pub struct NusbCancelToken<E> {
     inner: Arc<PipeInner<E>>,
     // cancel_all requires &mut Endpoint; we do it by locking.
     // type-erased action stored as fn pointer is not enough, so we use a closure.
+    #[allow(clippy::type_complexity)]
     do_cancel: Arc<dyn Fn(&Arc<PipeInner<E>>) + Send + Sync>,
 }
 

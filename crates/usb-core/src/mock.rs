@@ -170,6 +170,7 @@ impl MockDevice {
 
 struct MockDeviceRuntime {
     info: DeviceInfo,
+    #[allow(dead_code)]
     descriptor: DeviceDescriptor,
     active_config: u8,
     control_in_responses: VecDeque<Vec<u8>>,

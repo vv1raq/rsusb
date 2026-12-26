@@ -18,6 +18,7 @@ async fn main() -> usb_core::Result<()> {
             Some(usb_core::HotplugEvent::Left(id)) => {
                 println!("[-] bus={} addr={}", id.bus, id.address);
             }
+            Some(_) => {}
             None => break,
         }
     }
