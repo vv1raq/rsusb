@@ -1,0 +1,31 @@
+[package]
+name = "usb-core"
+description = "Cross-platform async USB core with typestate API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["rt-tokio"]
+backend-nusb = ["dep:nusb"]
+backend-rusb = ["dep:rusb"]
+rt-tokio = ["dep:tokio"]
+rt-smol = ["dep:smol"]
+iso = []
+test-util = ["dep:tokio"]
+
+[dependencies]
+nusb = { workspace = true, optional = true }
+rusb = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+smol = { workspace = true, optional = true }
+futures-core.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+smallvec = { workspace = true, features = ["serde"] }
+serde = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"] }
+futures-util.workspace = true

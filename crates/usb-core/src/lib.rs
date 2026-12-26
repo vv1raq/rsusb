@@ -1,0 +1,102 @@
+﻿//! Async, cross-platform, typestate-driven USB core.
+//!
+//! The public API is backend-agnostic. The default backend is `nusb` (pure Rust),
+//! with an optional `rusb` (libusb) backend behind a feature flag.
+//!
+//! # Design
+//! - **Typestate**: device/interface/endpoint states are encoded in types.
+//! - **Typed endpoints**: direction and transfer type are type parameters, so
+//!   invalid transfers (e.g. write to an IN bulk endpoint) do not compile.
+//! - **Async**: transfer futures are cancel-safe at the API boundary; dropping a
+//!   future requests backend cancellation.
+//! - **No panics**: library code returns [`Result`].
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![deny(rustdoc::broken_intra_doc_links)]
+
+/// Backend traits and cancellation contract.
+pub mod backend;
+/// Typed control-request builder and standard helpers.
+pub mod control;
+/// USB descriptor snapshot types.
+pub mod descriptors;
+/// Device handle and typestate transitions.
+pub mod device;
+/// Typed endpoints and transfer primitives.
+pub mod endpoint;
+/// Error types.
+pub mod error;
+/// Hotplug events and filters.
+pub mod hotplug;
+/// Interface handle and claim typestate.
+pub mod interface;
+#[cfg(feature = "iso")]
+/// Isochronous buffer layout and packet status.
+pub mod iso;
+#[cfg(feature = "backend-nusb")]
+/// Pure-Rust `nusb` backend adapter (skeleton).
+pub mod nusb_backend;
+#[cfg(feature = "backend-rusb")]
+/// libusb/rusb backend adapter (skeleton).
+pub mod rusb_backend;
+#[cfg(any(test, feature = "test-util"))]
+/// Mock backend for tests.
+pub mod mock;
+
+pub use control::{ControlPipe, ControlRequest, Direction as ControlDirection, Recipient, RequestType};
+pub use descriptors::{ConfigDescriptor, DeviceDescriptor, EndpointDescriptor, InterfaceDescriptor};
+pub use device::{DeviceId, DeviceInfo, Speed, UsbDevice};
+pub use endpoint::{Bulk, Endpoint, EndpointAddr, In, Interrupt, Isochronous, Out};
+pub use error::{Result, UsbError};
+pub use hotplug::{DeviceFilter, HotplugEvent};
+pub use interface::Interface;
+
+/// Host entry point parameterized by a backend.
+///
+/// With the default `backend-nusb` feature, use [`Host::new`].
+pub struct Host<B: backend::Backend> {
+    backend: B,
+}
+
+impl<B: backend::Backend> Host<B> {
+    /// Wrap a backend instance.
+    pub fn from_backend(backend: B) -> Self {
+        Self { backend }
+    }
+
+    /// Enumerate currently connected devices.
+    pub async fn enumerate(&self) -> Result<Vec<DeviceInfo>> {
+        self.backend.enumerate().await
+    }
+
+    /// Open the first device matching a filter.
+    pub async fn open(&self, filter: &DeviceFilter) -> Result<UsbDevice<B, device::state::Open>> {
+        let info = self
+            .enumerate()
+            .await?
+            .into_iter()
+            .find(|d| filter.matches(d))
+            .ok_or(UsbError::NotFound("no device matching filter"))?;
+        self.open_id(&info.id).await
+    }
+
+    /// Open a device by its stable-ish runtime id.
+    pub async fn open_id(&self, id: &DeviceId) -> Result<UsbDevice<B, device::state::Open>> {
+        let handle = self.backend.open(id).await?;
+        Ok(UsbDevice::from_handle(handle))
+    }
+
+    /// Subscribe to hotplug events.
+    pub fn watch(&self, filters: Vec<DeviceFilter>) -> Result<B::Hotplug> {
+        self.backend.watch(filters)
+    }
+}
+
+#[cfg(feature = "backend-nusb")]
+impl Host<nusb_backend::NusbBackend> {
+    /// Create a host using the pure-Rust `nusb` backend.
+    pub fn new() -> Result<Self> {
+        Ok(Self::from_backend(nusb_backend::NusbBackend::new()?))
+    }
+}
