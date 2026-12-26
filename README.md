@@ -1,0 +1,219 @@
+# rsusb
+
+Cross-platform async user-space USB stack in Rust.
+
+`libusb` gives you a C API with manual memory/lifetime rules and no transfer-direction safety. `rsusb` provides a safe, typestate-driven async API over a pure-Rust backend (`nusb`) with an optional `rusb`/libusb compatibility backend.
+
+## Workspace structure
+
+```text
+rsusb/
+  Cargo.toml                  # workspace
+  rust-toolchain.toml
+  .github/workflows/ci.yml
+  crates/
+    usb-core/                 # core: backend traits, typestate API, control, hotplug, iso
+    usb-drivers/              # device drivers on top of usb-core
+    usb-cli/                  # lsusb/usbmon-style CLI + TUI
+  examples/
+    bulk_echo.rs
+    ch340_serial.rs
+    hotplug_watch.rs
+```
+
+### Crates and responsibilities
+
+| Crate | Responsibility | Key deps |
+|---|---|---|
+| `usb-core` | Backend abstraction, typestate device/interface/endpoint, control builder, hotplug, iso buffers, errors | `nusb` (opt), `rusb` (opt), `tokio`/`smol` (opt), `futures-core`, `thiserror`, `bytes` |
+| `usb-drivers` | FTDI, CH340/CH341, ST-Link, Saleae drivers | `usb-core` |
+| `usb-cli` | `list`/`tree`/`watch`/`decode-control`/`tui` | `clap`, `ratatui`, `crossterm`, `usb-core` |
+
+### Feature flags (`usb-core`)
+
+| Feature | Default | Meaning |
+|---|---:|---|
+| `rt-tokio` | yes | Tokio runtime integration / tests |
+| `rt-smol` | no | smol runtime integration (runtime-agnostic core; adapter) |
+| `backend-nusb` | no (on in CLI) | Pure-Rust `nusb` backend |
+| `backend-rusb` | no | libusb backend via `rusb` (blocking pool + cancel) |
+| `iso` | no | Isochronous buffer/stream API |
+| `test-util` | no | Mock backend for unit/integration tests |
+
+## Key types and traits (core)
+
+```rust
+// error
+pub enum UsbError { NotFound(&'static str), Access, Disconnected, Cancelled, Timeout(Duration), Stall{endpoint}, Protocol(String), NoEndpoint{addr}, Busy(u8), Unsupported(&'static str), /* ... */ }
+
+// backend (internal boundary)
+pub trait Backend { type Device: DeviceHandle<Backend=Self>; type Hotplug: HotplugWatch; /* enumerate/open/watch */ }
+pub trait DeviceHandle { /* id/info/descriptor, set_configuration, claim_interface, control_in/out */ }
+pub trait InterfaceHandle { /* bulk_in/out, interrupt_in/out, clear_halt, release */ }
+pub trait BulkInPipe  { fn submit(&self, buf: Vec<u8>, timeout: Duration) -> impl Future<Output=(Vec<u8>, Result<usize>)> + Send; fn cancel_all(&self); }
+pub trait BulkOutPipe { /* same, write */ }
+pub trait HotplugWatch { fn next(&mut self) -> impl Future<Output = Option<HotplugEvent>> + Send; }
+
+// typestate
+pub mod device::state { pub struct Open; pub struct Active { configuration: u8 } }
+pub struct UsbDevice<B: Backend, S = state::Open> { /* ... */ }
+impl<B> UsbDevice<B, state::Open> {
+    pub async fn configure(self, cfg: u8) -> Result<UsbDevice<B, state::Active>>;
+    pub async fn into_active(self) -> Result<UsbDevice<B, state::Active>>;
+    pub fn control(&self) -> ControlPipe<'_, B>;
+}
+impl<B> UsbDevice<B, state::Active> {
+    pub async fn claim_interface(&self, n: u8) -> Result<Interface<B, Unclaimed>>;
+}
+
+pub mod interface::state { pub struct Unclaimed; pub struct Claimed; }
+pub struct Interface<B: Backend, S, const N: u8 = 0> { /* ... */ }
+impl<B> Interface<B, Unclaimed> { pub async fn activate(self) -> Result<Interface<B, Claimed>>; }
+impl<B> Interface<B, Claimed> {
+    pub fn bulk_in(&self, addr: u8)  -> Result<Endpoint<B, Bulk, In>>;
+    pub fn bulk_out(&self, addr: u8) -> Result<Endpoint<B, Bulk, Out>>;
+    pub fn endpoint<T: TransferType, D: Direction>(&self, addr: EndpointAddr) -> Result<Endpoint<B, T, D>>;
+}
+
+pub struct Endpoint<B: Backend, T: TransferType, D: Direction> { /* ... */ }
+impl<B> Endpoint<B, Bulk, In>  { pub async fn read(&self, buf: &mut [u8], t: Duration) -> Result<usize>; pub fn cancel(&self); }
+impl<B> Endpoint<B, Bulk, Out> { pub async fn write(&self, data: &[u8], t: Duration) -> Result<usize>; pub async fn write_all(...); pub fn cancel(&self); }
+// No write() for Bulk<In>, no read() for Bulk<Out> — does not compile.
+
+// control
+pub struct ControlRequest<D> { /* bmRequestType/bRequest/wValue/wIndex/wLength */ }
+impl ControlRequest<In>  { pub fn new(ty, recipient, req) -> Self; pub fn value(...).index(...).length(...).build(); }
+impl ControlRequest<Out> { pub fn new(ty, recipient, req) -> Self; pub fn value(...).index(...).build(); }
+impl ControlPipe<'_, B>  {
+    pub async fn in_transfer(&self, req: ControlRequest<In>) -> Result<Vec<u8>>;
+    pub async fn out_transfer(&self, req: ControlRequest<Out>, data: &[u8]) -> Result<usize>;
+}
+```
+
+## Typestate usage example
+
+```rust
+use std::time::Duration;
+use usb_core::{Host, DeviceFilter, ControlRequest, RequestType, Recipient};
+use usb_core::endpoint::{Bulk, In, Out};
+
+# async fn demo() -> usb_core::Result<()> {
+let host = Host::new()?;
+let dev = host.open(&DeviceFilter::vid_pid(0x1A86, 0x7523)).await?;
+
+// EP0 control is available in Open state.
+let _desc = dev.control().in_transfer(
+    ControlRequest::<usb_core::control::In>::new(RequestType::Standard, Recipient::Device, 0x06)
+        .value(0x0100).length(18)
+).await?;
+
+// Open -> Active (consumes Open device; cannot forget to configure).
+let dev = dev.into_active().await?;
+
+// Active -> claim -> Claimed.
+let iface = dev.claim_interface(0).await?.activate_default().await?;
+
+let ep_in  = iface.bulk_in(0x82)?;  // Endpoint<_, Bulk, In>
+let ep_out = iface.bulk_out(0x02)?; // Endpoint<_, Bulk, Out>
+
+ep_out.write_all(b"ping", Duration::from_secs(1)).await?;
+let mut buf = [0u8; 64];
+let n = ep_in.read(&mut buf, Duration::from_secs(1)).await?;
+
+// Compile errors (by design):
+// ep_in.write_all(b"x", Duration::from_secs(1)).await?;  // no method on Bulk<In>
+// let bad = iface.bulk_out(0x82)?;                        // runtime: wrong direction
+# Ok(()) }
+```
+
+## CH340 driver skeleton
+
+See [`crates/usb-drivers/src/ch34x/mod.rs`](crates/usb-drivers/src/ch34x/mod.rs).
+
+Flow:
+1. `Host::enumerate()` / filter by VID `0x1A86` + known PIDs.
+2. `host.open_id()` -> `UsbDevice<Open>`.
+3. `into_active()` -> set configuration (typestate transition).
+4. `claim_interface(0).activate_default()` -> `Interface<Claimed>`.
+5. Resolve typed endpoints: bulk IN `0x82`, bulk OUT `0x02` (validated against descriptor).
+6. Vendor control init (`GET_VERSION 0x5F`, init `0xA1`, modem `0xA4`).
+7. `set_config()` encodes baud/LCR via vendor requests `0x9A`.
+8. `read()`/`write()` delegate to typed bulk endpoints; cancel is exposed per endpoint.
+
+Error handling: USB errors are mapped to `Ch34xError` (`Usb` / `UnsupportedBaud` / `InitHandshake`), preserving disconnect/cancel semantics.
+
+## CLI commands
+
+```text
+usb-cli list [--vid <hex>] [--pid <hex>] [--json]
+usb-cli tree [--vid <hex>] [--pid <hex>] [--json]
+usb-cli watch [--vid <hex>] [--pid <hex>]
+usb-cli tui
+usb-cli decode-control <name> [--value <hex>] [--index <hex>] [--length <n>]
+```
+
+Example output:
+
+```text
+$ usb-cli list
+Bus 001 Device 004: ID 1a86:7523  QinHeng CH340  (serial: 0001, speed: Full)
+Bus 001 Device 006: ID 0483:3748  STMicroelectronics STM32 STLink  (serial: 53, speed: Full)
+
+$ usb-cli tree --vid 1a86
+Bus 001 Device 004: ID 1a86:7523  QinHeng CH340  (serial: 0001, speed: Full)
+  └─ config 1 (attrs=0x80, max_power=100mA)
+     └─ iface 0 alt 0 class=0xff subclass=0x01 proto=0x02
+        └─ ep 0x82 bulk  IN max_packet=32 interval=0
+        └─ ep 0x02 bulk OUT max_packet=32 interval=0
+
+$ usb-cli watch --vid 1a86
+watching for USB hotplug events (Ctrl+C to stop)...
+[+] Bus 001 Device 004: ID 1a86:7523  QinHeng CH340  (serial: 0001, speed: Full)
+[-] bus=1 addr=4 key=42
+
+$ usb-cli decode-control get_descriptor --value 0100 --length 18
+Standard GET_DESCRIPTOR (device)
+  bmRequestType: 0x80 (DEV->HOST, Standard, Device)
+  bRequest:      0x06
+  wValue:        0x0100
+  wIndex:        0x0000
+  wLength:       18
+```
+
+**CLI/TUI choice:** default is one-shot scriptable commands (`list/tree/watch/decode-control`) with `--json` for automation. `tui` is an interactive view for live exploration. This keeps the tool composable in shell pipelines (like `lsusb`) while still offering a discoverable interactive mode.
+
+## Non-trivial design notes
+
+- **Hotplug races**: hotplug emits `DeviceId` snapshots; open uses the backend key. Drivers must handle `UsbError::Disconnected` on any in-flight transfer. The mock/backend contract requires pending futures to resolve on disconnect (no hangs).
+- **Cancellation**: dropping a transfer future requests backend cancellation (`cancel_all`/per-transfer). Interface drop releases the claim and cancels in-flight transfers. No async Drop; release is best-effort/non-blocking.
+- **Isochronous**: fixed-layout `IsoInBuffer` (packets + contiguous data) so buffers can be resubmitted without realloc. Per-packet status distinguishes `Missed` vs `TransactionError`; callers decide retry/restart policy.
+- **Cross-platform**: nusb abstracts OS backends; Linux needs udev rules, Windows may need WinUSB for generic devices (CH340 often uses vendor driver; FTDI via WinUSB/libusb driver), macOS uses IOUSBHost. Hotplug is exposed as a stream; unsupported backends return `UsbError::Unsupported`.
+- **Safety**: `#![forbid(unsafe_code)]` in core/drivers. Any unavoidable unsafe in a future backend adapter must be isolated in a small module with invariants documented and fuzzed.
+
+## Implementation plan
+
+| Phase | Scope | Complexity | Notes |
+|---|---|---:|---|
+| 1. Core types | error, descriptors, control builder, typestate device/interface/endpoint, mock backend | M | Foundation; compile-time safety tests |
+| 2. nusb backend | enumerate/open/control/bulk/interrupt/hotplug mapping, cancellation | L | Platform quirks (WinUSB, macOS permissions), string descriptors |
+| 3. Hotplug robustness | disconnect race tests, in-flight cancel on remove, id stability | M | Needs real-device soak tests |
+| 4. CH340 driver | handshake, baud/LCR encoding variants, read/write API, example | M | Baud formula differs by CH340G/N/K/E |
+| 5. FTDI driver | UART + MPSSE sync, bitbang, multi-port FT2232/4232 | M/L | Chip-type baud base differences |
+| 6. ST-Link | V2/V3 endpoint selection, SWD enter/readreg, status parsing | L | Protocol versions/firmware quirks |
+| 7. Saleae | Logic8 capture start/read, Logic16 FPGA/command path | L | Logic16 needs bitstream handling |
+| 8. CLI/TUI | list/tree/watch/json, control decode, TUI polish | S/M | Scriptable first |
+| 9. Isochronous | nusb/platform iso queues, buffer ring, missed-packet policy | L | Most platform-specific part |
+| 10. CI/docs/release | clippy/fmt/doc tests, examples, semver policy | S | Doc warnings as errors |
+
+## Development
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --features usb-core/test-util -- -D warnings
+cargo test --workspace --features usb-core/test-util
+cargo doc --workspace --no-deps --features usb-core/test-util
+```
+
+## License
+
+MIT OR Apache-2.0

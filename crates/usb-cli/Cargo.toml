@@ -1,0 +1,20 @@
+[package]
+name = "usb-cli"
+description = "Cross-platform lsusb/usbmon-style CLI for usb-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+usb-core = { workspace = true, features = ["backend-nusb", "rt-tokio"] }
+clap.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+humansize.workspace = true
+anyhow = "1"
