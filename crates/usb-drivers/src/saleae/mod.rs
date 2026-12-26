@@ -7,9 +7,9 @@
 use core::time::Duration;
 use usb_core::backend::Backend;
 use usb_core::control::{ControlRequest, Recipient, RequestType};
-use usb_core::device::{state, UsbDevice};
+use usb_core::device::{UsbDevice, state};
 use usb_core::endpoint::{Bulk, Endpoint, In};
-use usb_core::interface::{state as iface_state, Interface};
+use usb_core::interface::{Interface, state as iface_state};
 use usb_core::{Host, Result, UsbError};
 
 /// Saleae vendor ID.
@@ -81,7 +81,12 @@ impl<B: Backend> Logic<B> {
         let dev = host.open_id(&info.id).await?.into_active().await?;
         let iface = dev.claim_interface(0).await?.activate_default().await?;
         let ep_in = iface.bulk_in(0x82)?; // typical for Logic 8
-        Ok(Self { dev, _iface: iface, ep_in, timeout: Duration::from_secs(2) })
+        Ok(Self {
+            dev,
+            _iface: iface,
+            ep_in,
+            timeout: Duration::from_secs(2),
+        })
     }
 
     /// Start sampling.
@@ -91,10 +96,18 @@ impl<B: Backend> Logic<B> {
         let mut payload = [0u8; 8];
         payload[0..2].copy_from_slice(&rate.divisor().to_le_bytes());
         payload[4..8].copy_from_slice(&sample_limit.to_le_bytes());
-        let req = ControlRequest::<usb_core::control::Out>::new(RequestType::Vendor, Recipient::Device, 0xB1)
-            .value(0)
-            .index(0);
-        self.dev.control().timeout(self.timeout).out_transfer(req, &payload).await?;
+        let req = ControlRequest::<usb_core::control::Out>::new(
+            RequestType::Vendor,
+            Recipient::Device,
+            0xB1,
+        )
+        .value(0)
+        .index(0);
+        self.dev
+            .control()
+            .timeout(self.timeout)
+            .out_transfer(req, &payload)
+            .await?;
         Ok(())
     }
 

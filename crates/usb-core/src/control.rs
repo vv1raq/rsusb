@@ -173,7 +173,12 @@ pub mod standard {
     use super::{ControlRequest, In, Out, Recipient, RequestType};
 
     /// `GET_DESCRIPTOR` (device-to-host, standard, device).
-    pub fn get_descriptor(desc_type: u8, desc_index: u8, lang_id: u16, length: u16) -> ControlRequest<In> {
+    pub fn get_descriptor(
+        desc_type: u8,
+        desc_index: u8,
+        lang_id: u16,
+        length: u16,
+    ) -> ControlRequest<In> {
         ControlRequest::<In>::new(RequestType::Standard, Recipient::Device, 0x06)
             .value(u16::from(desc_type) << 8 | u16::from(desc_index))
             .index(lang_id)

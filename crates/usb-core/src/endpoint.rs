@@ -1,4 +1,7 @@
-﻿use crate::backend::{Backend, BulkInPipe, BulkOutPipe, DeviceHandle, InterfaceHandle, InterruptInPipe, InterruptOutPipe};
+use crate::backend::{
+    Backend, BulkInPipe, BulkOutPipe, DeviceHandle, InterfaceHandle, InterruptInPipe,
+    InterruptOutPipe,
+};
 use crate::descriptors::{Dir, EndpointDescriptor, TransferKind};
 use crate::error::{Result, UsbError};
 use bytes::BytesMut;
@@ -31,24 +34,42 @@ pub trait Direction: Send + Sync + 'static {
     const DIR: Dir;
 }
 
-impl TransferType for Bulk { const KIND: TransferKind = TransferKind::Bulk; }
-impl TransferType for Interrupt { const KIND: TransferKind = TransferKind::Interrupt; }
-impl TransferType for Isochronous { const KIND: TransferKind = TransferKind::Isochronous; }
-impl Direction for In { const DIR: Dir = Dir::In; }
-impl Direction for Out { const DIR: Dir = Dir::Out; }
+impl TransferType for Bulk {
+    const KIND: TransferKind = TransferKind::Bulk;
+}
+impl TransferType for Interrupt {
+    const KIND: TransferKind = TransferKind::Interrupt;
+}
+impl TransferType for Isochronous {
+    const KIND: TransferKind = TransferKind::Isochronous;
+}
+impl Direction for In {
+    const DIR: Dir = Dir::In;
+}
+impl Direction for Out {
+    const DIR: Dir = Dir::Out;
+}
 
 /// A validated endpoint address.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct EndpointAddr(u8);
 impl EndpointAddr {
     /// Create from a raw endpoint address.
-    pub const fn new(addr: u8) -> Self { Self(addr) }
+    pub const fn new(addr: u8) -> Self {
+        Self(addr)
+    }
     /// Raw address.
-    pub const fn raw(self) -> u8 { self.0 }
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
     /// Whether the IN bit is set.
-    pub const fn is_in(self) -> bool { self.0 & 0x80 != 0 }
+    pub const fn is_in(self) -> bool {
+        self.0 & 0x80 != 0
+    }
     /// Endpoint number (low 4 bits).
-    pub const fn number(self) -> u8 { self.0 & 0x0f }
+    pub const fn number(self) -> u8 {
+        self.0 & 0x0f
+    }
 }
 
 pub(crate) enum PipeInner<B: Backend> {
@@ -70,19 +91,30 @@ pub struct Endpoint<B: Backend, T: TransferType, D: Direction> {
 
 impl<B: Backend, T: TransferType, D: Direction> Endpoint<B, T, D> {
     /// Endpoint address.
-    pub fn address(&self) -> EndpointAddr { self.addr }
+    pub fn address(&self) -> EndpointAddr {
+        self.addr
+    }
     /// Maximum packet size.
-    pub fn max_packet_size(&self) -> u16 { self.max_packet }
+    pub fn max_packet_size(&self) -> u16 {
+        self.max_packet
+    }
 
     #[cfg(any(test, feature = "test-util"))]
     /// Access the underlying pipe (test utility).
-    pub(crate) fn pipe_ref(&self) -> &PipeInner<B> { &self.pipe }
+    pub(crate) fn pipe_ref(&self) -> &PipeInner<B> {
+        &self.pipe
+    }
 }
 
 impl<B: Backend> Endpoint<B, Bulk, In> {
     pub(crate) fn open_typed(iface: &Arc<Iface<B>>, desc: EndpointDescriptor) -> Result<Self> {
         let pipe = iface.bulk_in(desc.address, desc.max_packet_size)?;
-        Ok(Self { pipe: Arc::new(PipeInner::BulkIn(pipe)), addr: EndpointAddr(desc.address), max_packet: desc.max_packet_size, _marker: PhantomData })
+        Ok(Self {
+            pipe: Arc::new(PipeInner::BulkIn(pipe)),
+            addr: EndpointAddr(desc.address),
+            max_packet: desc.max_packet_size,
+            _marker: PhantomData,
+        })
     }
     /// Read into `buf`, returning bytes transferred.
     pub async fn read(&self, buf: &mut [u8], timeout: Duration) -> Result<usize> {
@@ -104,13 +136,22 @@ impl<B: Backend> Endpoint<B, Bulk, In> {
         Ok(out)
     }
     /// Cancel all in-flight transfers on this endpoint.
-    pub fn cancel(&self) { if let PipeInner::BulkIn(p) = self.pipe.as_ref() { p.cancel_all(); } }
+    pub fn cancel(&self) {
+        if let PipeInner::BulkIn(p) = self.pipe.as_ref() {
+            p.cancel_all();
+        }
+    }
 }
 
 impl<B: Backend> Endpoint<B, Bulk, Out> {
     pub(crate) fn open_typed(iface: &Arc<Iface<B>>, desc: EndpointDescriptor) -> Result<Self> {
         let pipe = iface.bulk_out(desc.address, desc.max_packet_size)?;
-        Ok(Self { pipe: Arc::new(PipeInner::BulkOut(pipe)), addr: EndpointAddr(desc.address), max_packet: desc.max_packet_size, _marker: PhantomData })
+        Ok(Self {
+            pipe: Arc::new(PipeInner::BulkOut(pipe)),
+            addr: EndpointAddr(desc.address),
+            max_packet: desc.max_packet_size,
+            _marker: PhantomData,
+        })
     }
     /// Write `data`, returning bytes transferred.
     pub async fn write(&self, data: &[u8], timeout: Duration) -> Result<usize> {
@@ -125,19 +166,30 @@ impl<B: Backend> Endpoint<B, Bulk, Out> {
     pub async fn write_all(&self, mut data: &[u8], timeout: Duration) -> Result<()> {
         while !data.is_empty() {
             let n = self.write(data, timeout).await?;
-            if n == 0 { return Err(UsbError::Protocol("bulk OUT wrote 0 bytes".into())); }
+            if n == 0 {
+                return Err(UsbError::Protocol("bulk OUT wrote 0 bytes".into()));
+            }
             data = &data[n..];
         }
         Ok(())
     }
     /// Cancel all in-flight transfers on this endpoint.
-    pub fn cancel(&self) { if let PipeInner::BulkOut(p) = self.pipe.as_ref() { p.cancel_all(); } }
+    pub fn cancel(&self) {
+        if let PipeInner::BulkOut(p) = self.pipe.as_ref() {
+            p.cancel_all();
+        }
+    }
 }
 
 impl<B: Backend> Endpoint<B, Interrupt, In> {
     pub(crate) fn open_typed(iface: &Arc<Iface<B>>, desc: EndpointDescriptor) -> Result<Self> {
         let pipe = iface.interrupt_in(desc.address, desc.max_packet_size)?;
-        Ok(Self { pipe: Arc::new(PipeInner::InterruptIn(pipe)), addr: EndpointAddr(desc.address), max_packet: desc.max_packet_size, _marker: PhantomData })
+        Ok(Self {
+            pipe: Arc::new(PipeInner::InterruptIn(pipe)),
+            addr: EndpointAddr(desc.address),
+            max_packet: desc.max_packet_size,
+            _marker: PhantomData,
+        })
     }
     /// Read an interrupt transfer.
     pub async fn read(&self, buf: &mut [u8], timeout: Duration) -> Result<usize> {
@@ -151,13 +203,22 @@ impl<B: Backend> Endpoint<B, Interrupt, In> {
         Ok(n)
     }
     /// Cancel all in-flight transfers.
-    pub fn cancel(&self) { if let PipeInner::InterruptIn(p) = self.pipe.as_ref() { p.cancel_all(); } }
+    pub fn cancel(&self) {
+        if let PipeInner::InterruptIn(p) = self.pipe.as_ref() {
+            p.cancel_all();
+        }
+    }
 }
 
 impl<B: Backend> Endpoint<B, Interrupt, Out> {
     pub(crate) fn open_typed(iface: &Arc<Iface<B>>, desc: EndpointDescriptor) -> Result<Self> {
         let pipe = iface.interrupt_out(desc.address, desc.max_packet_size)?;
-        Ok(Self { pipe: Arc::new(PipeInner::InterruptOut(pipe)), addr: EndpointAddr(desc.address), max_packet: desc.max_packet_size, _marker: PhantomData })
+        Ok(Self {
+            pipe: Arc::new(PipeInner::InterruptOut(pipe)),
+            addr: EndpointAddr(desc.address),
+            max_packet: desc.max_packet_size,
+            _marker: PhantomData,
+        })
     }
     /// Write an interrupt transfer.
     pub async fn write(&self, data: &[u8], timeout: Duration) -> Result<usize> {
@@ -169,23 +230,54 @@ impl<B: Backend> Endpoint<B, Interrupt, Out> {
         res
     }
     /// Cancel all in-flight transfers.
-    pub fn cancel(&self) { if let PipeInner::InterruptOut(p) = self.pipe.as_ref() { p.cancel_all(); } }
+    pub fn cancel(&self) {
+        if let PipeInner::InterruptOut(p) = self.pipe.as_ref() {
+            p.cancel_all();
+        }
+    }
 }
 
 impl<B: Backend, T: TransferType, D: Direction> Endpoint<B, T, D> {
     pub(crate) fn open_any(iface: &Arc<Iface<B>>, desc: EndpointDescriptor) -> Result<Self> {
         match (T::KIND, D::DIR) {
-            (TransferKind::Bulk, Dir::In) => Ok(unsafe_transmute_endpoint(Endpoint::<B, Bulk, In>::open_typed(iface, desc)?)),
-            (TransferKind::Bulk, Dir::Out) => Ok(unsafe_transmute_endpoint(Endpoint::<B, Bulk, Out>::open_typed(iface, desc)?)),
-            (TransferKind::Interrupt, Dir::In) => Ok(unsafe_transmute_endpoint(Endpoint::<B, Interrupt, In>::open_typed(iface, desc)?)),
-            (TransferKind::Interrupt, Dir::Out) => Ok(unsafe_transmute_endpoint(Endpoint::<B, Interrupt, Out>::open_typed(iface, desc)?)),
-            _ => Err(UsbError::Unsupported("endpoint type not implemented for this backend")),
+            (TransferKind::Bulk, Dir::In) => Ok(unsafe_transmute_endpoint(
+                Endpoint::<B, Bulk, In>::open_typed(iface, desc)?,
+            )),
+            (TransferKind::Bulk, Dir::Out) => {
+                Ok(unsafe_transmute_endpoint(
+                    Endpoint::<B, Bulk, Out>::open_typed(iface, desc)?,
+                ))
+            }
+            (TransferKind::Interrupt, Dir::In) => {
+                Ok(unsafe_transmute_endpoint(
+                    Endpoint::<B, Interrupt, In>::open_typed(iface, desc)?,
+                ))
+            }
+            (TransferKind::Interrupt, Dir::Out) => {
+                Ok(unsafe_transmute_endpoint(
+                    Endpoint::<B, Interrupt, Out>::open_typed(iface, desc)?,
+                ))
+            }
+            _ => Err(UsbError::Unsupported(
+                "endpoint type not implemented for this backend",
+            )),
         }
     }
 }
 
-fn unsafe_transmute_endpoint<B: Backend, T1: TransferType, D1: Direction, T2: TransferType, D2: Direction>(
+fn unsafe_transmute_endpoint<
+    B: Backend,
+    T1: TransferType,
+    D1: Direction,
+    T2: TransferType,
+    D2: Direction,
+>(
     ep: Endpoint<B, T1, D1>,
 ) -> Endpoint<B, T2, D2> {
-    Endpoint { pipe: ep.pipe, addr: ep.addr, max_packet: ep.max_packet, _marker: PhantomData }
+    Endpoint {
+        pipe: ep.pipe,
+        addr: ep.addr,
+        max_packet: ep.max_packet,
+        _marker: PhantomData,
+    }
 }

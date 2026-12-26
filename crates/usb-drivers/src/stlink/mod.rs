@@ -5,9 +5,9 @@
 
 use core::time::Duration;
 use usb_core::backend::Backend;
-use usb_core::device::{state, UsbDevice};
+use usb_core::device::{UsbDevice, state};
 use usb_core::endpoint::{Bulk, Endpoint, In, Out};
-use usb_core::interface::{state as iface_state, Interface};
+use usb_core::interface::{Interface, state as iface_state};
 use usb_core::{Host, UsbError};
 
 /// STMicroelectronics vendor ID.
@@ -57,19 +57,30 @@ impl<B: Backend> StLink<B> {
         let infos = host.enumerate().await?;
         let info = infos
             .iter()
-            .find(|d| d.vid == VID_ST && matches!(d.pid, PID_STLINK_V2 | PID_STLINK_V2_1 | PID_STLINK_V3))
+            .find(|d| {
+                d.vid == VID_ST && matches!(d.pid, PID_STLINK_V2 | PID_STLINK_V2_1 | PID_STLINK_V3)
+            })
             .ok_or(UsbError::NotFound("ST-Link"))?;
         Self::open_id(host, &info.id).await
     }
 
     /// Open by device id.
-    pub async fn open_id(host: &Host<B>, id: &usb_core::device::DeviceId) -> std::result::Result<Self, StLinkError> {
+    pub async fn open_id(
+        host: &Host<B>,
+        id: &usb_core::device::DeviceId,
+    ) -> std::result::Result<Self, StLinkError> {
         let dev = host.open_id(id).await?.into_active().await?;
         let iface = dev.claim_interface(0).await?.activate_default().await?;
         // V2 typical endpoints: IN 0x81, OUT 0x02. V3 may differ; real impl selects by descriptor.
         let ep_in = iface.bulk_in(0x81)?;
         let ep_out = iface.bulk_out(0x02)?;
-        Ok(Self { _dev: dev, _iface: iface, ep_in, ep_out, timeout: Duration::from_secs(1) })
+        Ok(Self {
+            _dev: dev,
+            _iface: iface,
+            ep_in,
+            ep_out,
+            timeout: Duration::from_secs(1),
+        })
     }
 
     /// Read ST-Link version (command 0xF1). Returns raw bytes.

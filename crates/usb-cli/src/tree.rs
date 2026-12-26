@@ -1,5 +1,5 @@
-use usb_core::device::DeviceInfo;
 use usb_core::descriptors::TransferKind;
+use usb_core::device::DeviceInfo;
 
 pub fn format_device_line(d: &DeviceInfo) -> String {
     let name = match (&d.manufacturer, &d.product) {

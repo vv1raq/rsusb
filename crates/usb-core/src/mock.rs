@@ -1,16 +1,18 @@
-﻿use crate::backend::{
-    Backend, BulkInPipe, BulkOutPipe, DeviceHandle, HotplugWatch as HotplugWatchTrait, InterfaceHandle,
-    InterruptInPipe, InterruptOutPipe,
+use crate::backend::{
+    Backend, BulkInPipe, BulkOutPipe, DeviceHandle, HotplugWatch as HotplugWatchTrait,
+    InterfaceHandle, InterruptInPipe, InterruptOutPipe,
 };
 use crate::control::ControlSetup;
-use crate::descriptors::{ConfigDescriptor, DeviceDescriptor, Dir, EndpointDescriptor, InterfaceDescriptor, TransferKind};
+use crate::descriptors::{
+    ConfigDescriptor, DeviceDescriptor, Dir, EndpointDescriptor, InterfaceDescriptor, TransferKind,
+};
 use crate::device::{DeviceId, DeviceInfo, Speed};
 use crate::error::{Result, UsbError};
 use crate::hotplug::{DeviceFilter, HotplugEvent};
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{Notify, broadcast};
 
 /// A mock backend.
 #[derive(Clone, Default)]
@@ -259,7 +261,12 @@ impl DeviceHandle for MockDeviceHandle {
             .ok_or_else(|| UsbError::Protocol("mock has no queued control-in response".into()))
     }
 
-    async fn control_out(&self, setup: ControlSetup, data: &[u8], _timeout: Duration) -> Result<usize> {
+    async fn control_out(
+        &self,
+        setup: ControlSetup,
+        data: &[u8],
+        _timeout: Duration,
+    ) -> Result<usize> {
         let mut st = self.inner.lock().expect("mock mutex poisoned");
         if st.disconnected {
             return Err(UsbError::Disconnected);
@@ -412,7 +419,10 @@ impl BulkOutPipe for MockBulkOutPipe {
             return (buf, Err(UsbError::Cancelled));
         }
         let n = buf.len();
-        self.log.lock().expect("mock mutex poisoned").push(buf.clone());
+        self.log
+            .lock()
+            .expect("mock mutex poisoned")
+            .push(buf.clone());
         (buf, Ok(n))
     }
     fn cancel_all(&self) {

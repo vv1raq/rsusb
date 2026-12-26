@@ -6,9 +6,9 @@
 use core::time::Duration;
 use usb_core::backend::Backend;
 use usb_core::control::{ControlRequest, Recipient, RequestType};
-use usb_core::device::{state, UsbDevice};
+use usb_core::device::{UsbDevice, state};
 use usb_core::endpoint::{Bulk, Endpoint, In, Out};
-use usb_core::interface::{state as iface_state, Interface};
+use usb_core::interface::{Interface, state as iface_state};
 use usb_core::{Host, Result, UsbError};
 
 /// WCH vendor ID.
@@ -120,7 +120,10 @@ impl<B: Backend> Ch340<B> {
     }
 
     /// Open by device id.
-    pub async fn open_id(host: &Host<B>, id: &usb_core::device::DeviceId) -> std::result::Result<Self, Ch34xError> {
+    pub async fn open_id(
+        host: &Host<B>,
+        id: &usb_core::device::DeviceId,
+    ) -> std::result::Result<Self, Ch34xError> {
         let dev = host.open_id(id).await?;
         let dev = dev.into_active().await?;
         let iface = dev.claim_interface(0).await?.activate_default().await?;
@@ -153,8 +156,12 @@ impl<B: Backend> Ch340<B> {
         let lcr = encode_lcr(cfg);
 
         // CH340 baud programming sequence (common for CH340G).
-        self.vendor_write(0x9A, 0x1312, u16::from(baud_div) | (u16::from(baud_mod) << 8))
-            .await?;
+        self.vendor_write(
+            0x9A,
+            0x1312,
+            u16::from(baud_div) | (u16::from(baud_mod) << 8),
+        )
+        .await?;
         self.vendor_write(0x9A, 0x0F2C, u16::from(lcr)).await?;
         Ok(())
     }
@@ -192,23 +199,50 @@ impl<B: Backend> Ch340<B> {
         Ok(())
     }
 
-    async fn vendor_read(&self, request: u8, value: u16, index: u16) -> std::result::Result<u16, Ch34xError> {
-        let req = ControlRequest::<usb_core::control::In>::new(RequestType::Vendor, Recipient::Device, request)
-            .value(value)
-            .index(index)
-            .length(2);
-        let data = self._dev.control().timeout(self.timeout).in_transfer(req).await?;
+    async fn vendor_read(
+        &self,
+        request: u8,
+        value: u16,
+        index: u16,
+    ) -> std::result::Result<u16, Ch34xError> {
+        let req = ControlRequest::<usb_core::control::In>::new(
+            RequestType::Vendor,
+            Recipient::Device,
+            request,
+        )
+        .value(value)
+        .index(index)
+        .length(2);
+        let data = self
+            ._dev
+            .control()
+            .timeout(self.timeout)
+            .in_transfer(req)
+            .await?;
         if data.len() < 2 {
             return Err(Ch34xError::InitHandshake);
         }
         Ok(u16::from_le_bytes([data[0], data[1]]))
     }
 
-    async fn vendor_write(&self, request: u8, value: u16, index: u16) -> std::result::Result<(), Ch34xError> {
-        let req = ControlRequest::<usb_core::control::Out>::new(RequestType::Vendor, Recipient::Device, request)
-            .value(value)
-            .index(index);
-        self._dev.control().timeout(self.timeout).out_transfer(req, &[]).await?;
+    async fn vendor_write(
+        &self,
+        request: u8,
+        value: u16,
+        index: u16,
+    ) -> std::result::Result<(), Ch34xError> {
+        let req = ControlRequest::<usb_core::control::Out>::new(
+            RequestType::Vendor,
+            Recipient::Device,
+            request,
+        )
+        .value(value)
+        .index(index);
+        self._dev
+            .control()
+            .timeout(self.timeout)
+            .out_transfer(req, &[])
+            .await?;
         Ok(())
     }
 }

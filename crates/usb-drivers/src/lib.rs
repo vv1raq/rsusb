@@ -10,7 +10,7 @@
 pub mod ch34x;
 #[cfg(feature = "ftdi")]
 pub mod ftdi;
-#[cfg(feature = "stlink")]
-pub mod stlink;
 #[cfg(feature = "saleae")]
 pub mod saleae;
+#[cfg(feature = "stlink")]
+pub mod stlink;

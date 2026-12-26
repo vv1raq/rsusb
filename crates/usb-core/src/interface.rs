@@ -1,4 +1,4 @@
-﻿use crate::backend::{Backend, DeviceHandle, InterfaceHandle};
+use crate::backend::{Backend, DeviceHandle, InterfaceHandle};
 use crate::descriptors::{Dir, EndpointDescriptor, InterfaceDescriptor, TransferKind};
 use crate::endpoint::{Bulk, Direction, Endpoint, EndpointAddr, In, Interrupt, Out, TransferType};
 use crate::error::{Result, UsbError};
@@ -27,7 +27,12 @@ pub struct Interface<B: Backend, S, const N: u8 = 0> {
 
 impl<B: Backend, const N: u8> Interface<B, state::Unclaimed, N> {
     pub(crate) fn new(handle: Iface<B>, desc: InterfaceDescriptor) -> Self {
-        Self { handle: Arc::new(handle), desc, released: false, _state: PhantomData }
+        Self {
+            handle: Arc::new(handle),
+            desc,
+            released: false,
+            _state: PhantomData,
+        }
     }
 
     /// Activate this interface (alt setting already selected during claim).
@@ -35,7 +40,12 @@ impl<B: Backend, const N: u8> Interface<B, state::Unclaimed, N> {
         let handle = self.handle.clone();
         let desc = self.desc.clone();
         self.released = true; // transfer ownership; prevent OS release on drop of Unclaimed
-        Ok(Interface { handle, desc, released: false, _state: PhantomData })
+        Ok(Interface {
+            handle,
+            desc,
+            released: false,
+            _state: PhantomData,
+        })
     }
 
     /// Select a different alternate setting and activate.
@@ -47,7 +57,12 @@ impl<B: Backend, const N: u8> Interface<B, state::Unclaimed, N> {
         let mut desc = self.desc.clone();
         desc.alt_setting = alt;
         self.released = true;
-        Ok(Interface { handle, desc, released: false, _state: PhantomData })
+        Ok(Interface {
+            handle,
+            desc,
+            released: false,
+            _state: PhantomData,
+        })
     }
 
     /// Convenience alias.
@@ -58,9 +73,13 @@ impl<B: Backend, const N: u8> Interface<B, state::Unclaimed, N> {
 
 impl<B: Backend, S, const N: u8> Interface<B, S, N> {
     /// Interface number.
-    pub fn number(&self) -> u8 { self.desc.number }
+    pub fn number(&self) -> u8 {
+        self.desc.number
+    }
     /// Interface descriptor snapshot.
-    pub fn descriptor(&self) -> &InterfaceDescriptor { &self.desc }
+    pub fn descriptor(&self) -> &InterfaceDescriptor {
+        &self.desc
+    }
 
     fn find_endpoint(&self, addr: u8, kind: TransferKind, dir: Dir) -> Result<EndpointDescriptor> {
         self.desc
@@ -74,22 +93,36 @@ impl<B: Backend, S, const N: u8> Interface<B, S, N> {
 
 impl<B: Backend, const N: u8> Interface<B, state::Claimed, N> {
     /// Open a typed endpoint after validating it against the active descriptor.
-    pub fn endpoint<T: TransferType, D: Direction>(&self, addr: EndpointAddr) -> Result<Endpoint<B, T, D>> {
+    pub fn endpoint<T: TransferType, D: Direction>(
+        &self,
+        addr: EndpointAddr,
+    ) -> Result<Endpoint<B, T, D>> {
         let ep = self.find_endpoint(addr.raw(), T::KIND, D::DIR)?;
         Endpoint::open_any(&self.handle, ep)
     }
 
     /// Open a bulk IN endpoint.
-    pub fn bulk_in(&self, addr: u8) -> Result<Endpoint<B, Bulk, In>> { self.endpoint(EndpointAddr::new(addr)) }
+    pub fn bulk_in(&self, addr: u8) -> Result<Endpoint<B, Bulk, In>> {
+        self.endpoint(EndpointAddr::new(addr))
+    }
     /// Open a bulk OUT endpoint.
-    pub fn bulk_out(&self, addr: u8) -> Result<Endpoint<B, Bulk, Out>> { self.endpoint(EndpointAddr::new(addr)) }
+    pub fn bulk_out(&self, addr: u8) -> Result<Endpoint<B, Bulk, Out>> {
+        self.endpoint(EndpointAddr::new(addr))
+    }
     /// Open an interrupt IN endpoint.
-    pub fn interrupt_in(&self, addr: u8) -> Result<Endpoint<B, Interrupt, In>> { self.endpoint(EndpointAddr::new(addr)) }
+    pub fn interrupt_in(&self, addr: u8) -> Result<Endpoint<B, Interrupt, In>> {
+        self.endpoint(EndpointAddr::new(addr))
+    }
     /// Open an interrupt OUT endpoint.
-    pub fn interrupt_out(&self, addr: u8) -> Result<Endpoint<B, Interrupt, Out>> { self.endpoint(EndpointAddr::new(addr)) }
+    pub fn interrupt_out(&self, addr: u8) -> Result<Endpoint<B, Interrupt, Out>> {
+        self.endpoint(EndpointAddr::new(addr))
+    }
 
     /// Clear a halt/stall condition on an endpoint.
-    pub async fn clear_halt<T: TransferType, D: Direction>(&self, ep: &Endpoint<B, T, D>) -> Result<()> {
+    pub async fn clear_halt<T: TransferType, D: Direction>(
+        &self,
+        ep: &Endpoint<B, T, D>,
+    ) -> Result<()> {
         self.handle.clear_halt(ep.address().raw()).await
     }
 }

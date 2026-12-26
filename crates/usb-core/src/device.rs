@@ -167,7 +167,10 @@ impl<B: Backend> UsbDevice<B, state::Active> {
     }
 
     /// Claim an interface by number (dynamic).
-    pub async fn claim_interface(&self, number: u8) -> Result<Interface<B, interface::state::Unclaimed>> {
+    pub async fn claim_interface(
+        &self,
+        number: u8,
+    ) -> Result<Interface<B, interface::state::Unclaimed>> {
         self.claim_interface_with_alt(number, 0).await
     }
 

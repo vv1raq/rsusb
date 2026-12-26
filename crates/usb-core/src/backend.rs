@@ -166,6 +166,11 @@ pub trait HotplugWatch: Send + 'static {
 }
 
 /// Helper for descriptor validation.
-pub fn matches_endpoint(kind: TransferKind, dir: Dir, addr: u8, ep: &crate::descriptors::EndpointDescriptor) -> bool {
+pub fn matches_endpoint(
+    kind: TransferKind,
+    dir: Dir,
+    addr: u8,
+    ep: &crate::descriptors::EndpointDescriptor,
+) -> bool {
     ep.matches(addr, kind, dir)
 }

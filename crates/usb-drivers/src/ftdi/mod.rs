@@ -6,9 +6,9 @@
 use core::time::Duration;
 use usb_core::backend::Backend;
 use usb_core::control::{ControlRequest, Recipient, RequestType};
-use usb_core::device::{state, UsbDevice};
+use usb_core::device::{UsbDevice, state};
 use usb_core::endpoint::{Bulk, Endpoint, In, Out};
-use usb_core::interface::{state as iface_state, Interface};
+use usb_core::interface::{Interface, state as iface_state};
 use usb_core::{Host, Result, UsbError};
 
 /// FTDI vendor ID.
@@ -95,7 +95,12 @@ pub enum FtdiStopBits {
 
 impl Default for UartConfig {
     fn default() -> Self {
-        Self { baud: 115_200, data_bits: 8, parity: FtdiParity::None, stop_bits: FtdiStopBits::One }
+        Self {
+            baud: 115_200,
+            data_bits: 8,
+            parity: FtdiParity::None,
+            stop_bits: FtdiStopBits::One,
+        }
     }
 }
 
@@ -146,15 +151,30 @@ impl<B: Backend> FtdiPort<B> {
     }
 
     /// Open by id and port.
-    pub async fn open_id(host: &Host<B>, id: &usb_core::device::DeviceId, port: Port) -> std::result::Result<Self, FtdiError> {
+    pub async fn open_id(
+        host: &Host<B>,
+        id: &usb_core::device::DeviceId,
+        port: Port,
+    ) -> std::result::Result<Self, FtdiError> {
         let dev = host.open_id(id).await?.into_active().await?;
-        let iface = dev.claim_interface(port.interface_number()).await?.activate_default().await?;
+        let iface = dev
+            .claim_interface(port.interface_number())
+            .await?
+            .activate_default()
+            .await?;
         // FTDI convention: IN 0x81/0x83/..., OUT 0x02/0x04/...
         let in_addr = 0x81 + port.interface_number() * 2;
         let out_addr = 0x02 + port.interface_number() * 2;
         let ep_in = iface.bulk_in(in_addr)?;
         let ep_out = iface.bulk_out(out_addr)?;
-        let this = Self { _dev: dev, _iface: iface, ep_in, ep_out, port, timeout: Duration::from_secs(1) };
+        let this = Self {
+            _dev: dev,
+            _iface: iface,
+            ep_in,
+            ep_out,
+            port,
+            timeout: Duration::from_secs(1),
+        };
         this.reset().await?;
         Ok(this)
     }
@@ -176,7 +196,10 @@ impl<B: Backend> FtdiPort<B> {
             FtdiParity::Mark => 0x300,
             FtdiParity::Space => 0x400,
         };
-        value |= match cfg.stop_bits { FtdiStopBits::One => 0x000, FtdiStopBits::Two => 0x1000 };
+        value |= match cfg.stop_bits {
+            FtdiStopBits::One => 0x000,
+            FtdiStopBits::Two => 0x1000,
+        };
         self.vendor_out(0x04, value, self.port.index()).await?; // SIO_SET_DATA
         self.vendor_out(0x0B, 0, self.port.index()).await?; // SET_BITMODE reset (UART)
         Ok(())
@@ -186,9 +209,15 @@ impl<B: Backend> FtdiPort<B> {
     pub async fn configure_mpsse(&self, cfg: MpsseConfig) -> std::result::Result<(), FtdiError> {
         self.reset().await?;
         // Enable MPSSE: bitmode 0x02.
-        self.vendor_out(0x0B, u16::from(cfg.value_low) | (u16::from(cfg.direction_low) << 8) | 0x0200, self.port.index()).await?;
+        self.vendor_out(
+            0x0B,
+            u16::from(cfg.value_low) | (u16::from(cfg.direction_low) << 8) | 0x0200,
+            self.port.index(),
+        )
+        .await?;
         // Set clock divisor command sequence over bulk OUT.
-        let divisor = (30_000_000u32 / cfg.clock_hz.saturating_sub(1).max(1)).saturating_sub(1) as u16;
+        let divisor =
+            (30_000_000u32 / cfg.clock_hz.saturating_sub(1).max(1)).saturating_sub(1) as u16;
         let cmd = [0x86, (divisor & 0xff) as u8, (divisor >> 8) as u8]; // TCK_DIVISOR
         self.ep_out.write_all(&cmd, self.timeout).await?;
         self.sync_mpsse().await
@@ -226,19 +255,31 @@ impl<B: Backend> FtdiPort<B> {
     }
 
     async fn vendor_out(&self, request: u8, value: u16, index: u16) -> Result<()> {
-        let req = ControlRequest::<usb_core::control::Out>::new(RequestType::Vendor, Recipient::Device, request)
-            .value(value)
-            .index(index);
-        self._dev.control().timeout(self.timeout).out_transfer(req, &[]).await?;
+        let req = ControlRequest::<usb_core::control::Out>::new(
+            RequestType::Vendor,
+            Recipient::Device,
+            request,
+        )
+        .value(value)
+        .index(index);
+        self._dev
+            .control()
+            .timeout(self.timeout)
+            .out_transfer(req, &[])
+            .await?;
         Ok(())
     }
 }
 
 fn baud_divisor(baud: u32) -> std::result::Result<(u16, u8), FtdiError> {
-    if baud == 0 { return Err(FtdiError::UnsupportedBaud(baud)); }
+    if baud == 0 {
+        return Err(FtdiError::UnsupportedBaud(baud));
+    }
     // Simplified FT232R base (3MHz). FT232H uses 12MHz and different encoding.
     // Production: select base by chip type and use FTDI's fractional table.
     let div = (3_000_000u32 + baud / 2) / baud;
-    if div == 0 || div > 0xFFFF { return Err(FtdiError::UnsupportedBaud(baud)); }
+    if div == 0 || div > 0xFFFF {
+        return Err(FtdiError::UnsupportedBaud(baud));
+    }
     Ok((div as u16, 0))
 }

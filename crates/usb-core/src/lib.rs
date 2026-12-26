@@ -1,4 +1,4 @@
-﻿//! Async, cross-platform, typestate-driven USB core.
+//! Async, cross-platform, typestate-driven USB core.
 //!
 //! The public API is backend-agnostic. The default backend is `nusb` (pure Rust),
 //! with an optional `rusb` (libusb) backend behind a feature flag.
@@ -34,18 +34,22 @@ pub mod interface;
 #[cfg(feature = "iso")]
 /// Isochronous buffer layout and packet status.
 pub mod iso;
+#[cfg(any(test, feature = "test-util"))]
+/// Mock backend for tests.
+pub mod mock;
 #[cfg(feature = "backend-nusb")]
 /// Pure-Rust `nusb` backend adapter (skeleton).
 pub mod nusb_backend;
 #[cfg(feature = "backend-rusb")]
 /// libusb/rusb backend adapter (skeleton).
 pub mod rusb_backend;
-#[cfg(any(test, feature = "test-util"))]
-/// Mock backend for tests.
-pub mod mock;
 
-pub use control::{ControlPipe, ControlRequest, Direction as ControlDirection, Recipient, RequestType};
-pub use descriptors::{ConfigDescriptor, DeviceDescriptor, EndpointDescriptor, InterfaceDescriptor};
+pub use control::{
+    ControlPipe, ControlRequest, Direction as ControlDirection, Recipient, RequestType,
+};
+pub use descriptors::{
+    ConfigDescriptor, DeviceDescriptor, EndpointDescriptor, InterfaceDescriptor,
+};
 pub use device::{DeviceId, DeviceInfo, Speed, UsbDevice};
 pub use endpoint::{Bulk, Endpoint, EndpointAddr, In, Interrupt, Isochronous, Out};
 pub use error::{Result, UsbError};
