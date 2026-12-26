@@ -1,0 +1,27 @@
+[package]
+name = "usb-drivers"
+description = "Ready-made USB device drivers built on usb-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["ftdi", "ch34x", "stlink", "saleae"]
+ftdi = []
+ch34x = []
+stlink = []
+saleae = []
+
+[dependencies]
+usb-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+bitflags.workspace = true
+futures-util.workspace = true
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"] }
+usb-core = { workspace = true, features = ["test-util"] }
