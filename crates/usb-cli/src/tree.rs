@@ -1,4 +1,4 @@
-use usb_core::descriptors::TransferKind;
+﻿use usb_core::descriptors::TransferKind;
 use usb_core::device::DeviceInfo;
 
 pub fn format_device_line(d: &DeviceInfo) -> String {
@@ -21,12 +21,12 @@ pub fn format_device_tree(d: &DeviceInfo) -> String {
     out.push('\n');
     for cfg in &d.configs {
         out.push_str(&format!(
-            "  └─ config {} (attrs=0x{:02x}, max_power={}mA)\n",
+            "  |- config {} (attrs=0x{:02x}, max_power={}mA)\n",
             cfg.configuration_value, cfg.attributes, cfg.max_power_ma
         ));
         for iface in &cfg.interfaces {
             out.push_str(&format!(
-                "     └─ iface {} alt {} class=0x{:02x} subclass=0x{:02x} proto=0x{:02x}\n",
+                "  |  |- iface {} alt {} class=0x{:02x} subclass=0x{:02x} proto=0x{:02x}\n",
                 iface.number, iface.alt_setting, iface.class, iface.subclass, iface.protocol
             ));
             for ep in &iface.endpoints {
@@ -41,7 +41,7 @@ pub fn format_device_tree(d: &DeviceInfo) -> String {
                     usb_core::descriptors::Dir::Out => "OUT",
                 };
                 out.push_str(&format!(
-                    "        └─ ep 0x{:02x} {:>4} {:>3} max_packet={} interval={}\n",
+                    "  |  |  |- ep 0x{:02x} {:>4} {:>3} max_packet={} interval={}\n",
                     ep.address, kind, dir, ep.max_packet_size, ep.interval
                 ));
             }

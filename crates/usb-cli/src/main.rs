@@ -137,6 +137,7 @@ async fn main() -> Result<()> {
                         "[-] bus={} addr={} key={}",
                         id.bus, id.address, id.backend_key
                     ),
+                    _ => println!("[?] unknown hotplug event"),
                 }
             }
         }
