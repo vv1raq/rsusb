@@ -1,16 +1,4 @@
-//! Backend abstraction.
-//!
-//! This module is intentionally small. The public API is expressed in terms of
-//! [`crate::UsbDevice`] / [`crate::Interface`] / [`crate::Endpoint`]; backends
-//! only provide handles and raw transfer primitives.
-//!
-//! # Cancellation contract
-//! Implementations MUST make `cancel_all()` best-effort non-blocking and MUST
-//! ensure that pending transfer futures resolve with [`crate::UsbError::Cancelled`]
-//! (or `Disconnected`) rather than hanging forever. Drop of a pipe/handle SHOULD
-//! cancel in-flight transfers.
-
-use crate::control::ControlSetup;
+﻿use crate::control::ControlSetup;
 use crate::descriptors::{DeviceDescriptor, Dir, TransferKind};
 use crate::device::{DeviceId, DeviceInfo};
 use crate::error::Result;
@@ -111,8 +99,61 @@ pub trait InterfaceHandle: Send + Sync + 'static {
     fn release(&self);
 }
 
+/// Per-transfer cancellation handle.
+///
+/// Backends return/use this to cancel a specific in-flight transfer.
+/// Dropping a transfer future SHOULD trigger cancellation for that transfer.
+pub trait TransferCancel: Send + Sync + 'static {
+    /// Request cancellation of the associated transfer. Best-effort, non-blocking.
+    fn cancel(&self);
+}
+
+/// A no-op cancel handle for backends that only support cancel-all.
+#[derive(Debug, Clone, Default)]
+pub struct NoopCancel;
+impl TransferCancel for NoopCancel {
+    fn cancel(&self) {}
+}
+
+/// Guard that cancels a transfer when dropped unless disarmed.
+#[derive(Debug)]
+pub struct CancelOnDrop<T: TransferCancel> {
+    token: Option<T>,
+}
+impl<T: TransferCancel> CancelOnDrop<T> {
+    /// Create a new guard.
+    pub fn new(token: T) -> Self {
+        Self { token: Some(token) }
+    }
+    /// Disarm the guard (transfer completed normally).
+    pub fn disarm(&mut self) {
+        self.token = None;
+    }
+    /// Cancel now.
+    pub fn cancel_now(&self) {
+        if let Some(t) = &self.token {
+            t.cancel();
+        }
+    }
+}
+impl<T: TransferCancel> Drop for CancelOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(t) = self.token.take() {
+            t.cancel();
+        }
+    }
+}
+
 /// Bulk IN transfer primitive.
+///
+/// # Cancellation contract
+/// Implementations MUST make `cancel_all()` best-effort non-blocking and MUST
+/// ensure that pending transfer futures resolve with [`crate::UsbError::Cancelled`]
+/// (or `Disconnected`) rather than hanging forever. Dropping the future returned by
+/// `submit` SHOULD cancel that specific transfer (not necessarily others).
 pub trait BulkInPipe: Send + Sync + 'static {
+    /// Per-transfer cancel token.
+    type Cancel: TransferCancel;
     /// Submit a read transfer. The returned buffer is the same buffer, for reuse.
     fn submit(
         &self,
@@ -125,6 +166,8 @@ pub trait BulkInPipe: Send + Sync + 'static {
 
 /// Bulk OUT transfer primitive.
 pub trait BulkOutPipe: Send + Sync + 'static {
+    /// Per-transfer cancel token.
+    type Cancel: TransferCancel;
     /// Submit a write transfer.
     fn submit(
         &self,
@@ -137,6 +180,8 @@ pub trait BulkOutPipe: Send + Sync + 'static {
 
 /// Interrupt IN transfer primitive.
 pub trait InterruptInPipe: Send + Sync + 'static {
+    /// Per-transfer cancel token.
+    type Cancel: TransferCancel;
     /// Submit a read transfer.
     fn submit(
         &self,
@@ -149,6 +194,8 @@ pub trait InterruptInPipe: Send + Sync + 'static {
 
 /// Interrupt OUT transfer primitive.
 pub trait InterruptOutPipe: Send + Sync + 'static {
+    /// Per-transfer cancel token.
+    type Cancel: TransferCancel;
     /// Submit a write transfer.
     fn submit(
         &self,

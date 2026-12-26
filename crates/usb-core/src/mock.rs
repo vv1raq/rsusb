@@ -1,4 +1,4 @@
-use crate::backend::{
+﻿use crate::backend::{
     Backend, BulkInPipe, BulkOutPipe, DeviceHandle, HotplugWatch as HotplugWatchTrait,
     InterfaceHandle, InterruptInPipe, InterruptOutPipe,
 };
@@ -367,6 +367,7 @@ impl MockBulkInPipe {
     }
 }
 impl BulkInPipe for MockBulkInPipe {
+    type Cancel = crate::backend::NoopCancel;
     async fn submit(&self, mut buf: Vec<u8>, _timeout: Duration) -> (Vec<u8>, Result<usize>) {
         loop {
             let notify = {
@@ -414,6 +415,7 @@ impl MockBulkOutPipe {
     }
 }
 impl BulkOutPipe for MockBulkOutPipe {
+    type Cancel = crate::backend::NoopCancel;
     async fn submit(&self, buf: Vec<u8>, _timeout: Duration) -> (Vec<u8>, Result<usize>) {
         if *self.cancelled.lock().expect("mock mutex poisoned") {
             return (buf, Err(UsbError::Cancelled));
@@ -449,6 +451,7 @@ impl MockInterruptInPipe {
     }
 }
 impl InterruptInPipe for MockInterruptInPipe {
+    type Cancel = crate::backend::NoopCancel;
     async fn submit(&self, mut buf: Vec<u8>, _timeout: Duration) -> (Vec<u8>, Result<usize>) {
         loop {
             let notify = {
@@ -488,6 +491,7 @@ impl MockInterruptOutPipe {
     }
 }
 impl InterruptOutPipe for MockInterruptOutPipe {
+    type Cancel = crate::backend::NoopCancel;
     async fn submit(&self, buf: Vec<u8>, _timeout: Duration) -> (Vec<u8>, Result<usize>) {
         if *self.cancelled.lock().expect("mock mutex poisoned") {
             return (buf, Err(UsbError::Cancelled));
@@ -575,3 +579,4 @@ impl crate::endpoint::Endpoint<MockBackend, crate::endpoint::Bulk, crate::endpoi
         }
     }
 }
+

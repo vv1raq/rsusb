@@ -1,4 +1,4 @@
-//! `rusb` (libusb) backend skeleton.
+﻿//! `rusb` (libusb) backend skeleton.
 //!
 //! This backend is intended for environments where nusb is not available.
 //! Because libusb is largely synchronous, transfers are executed on a blocking
@@ -120,6 +120,7 @@ macro_rules! stub_pipe {
         #[derive(Debug)]
         pub struct $name;
         impl $trait for $name {
+            type Cancel = crate::backend::NoopCancel;
             async fn submit(&self, buf: Vec<u8>, _timeout: Duration) -> (Vec<u8>, Result<usize>) {
                 (buf, Err(UsbError::Unsupported("rusb skeleton")))
             }
@@ -140,3 +141,4 @@ impl HotplugWatch for RusbHotplugWatch {
         None
     }
 }
+
