@@ -1,4 +1,4 @@
-﻿//! `rusb` (libusb) backend skeleton.
+//! `rusb` (libusb) backend skeleton.
 //!
 //! This backend is intended for environments where nusb is not available.
 //! Because libusb is largely synchronous, transfers are executed on a blocking
@@ -141,4 +141,3 @@ impl HotplugWatch for RusbHotplugWatch {
         None
     }
 }
-

@@ -1,8 +1,8 @@
-﻿//! `nusb` backend (pure Rust, async).
+//! `nusb` backend (pure Rust, async).
 
 use crate::backend::{
-    Backend, BulkInPipe, BulkOutPipe, DeviceHandle, HotplugWatch, InterfaceHandle,
-    InterruptInPipe, InterruptOutPipe, TransferCancel,
+    Backend, BulkInPipe, BulkOutPipe, DeviceHandle, HotplugWatch, InterfaceHandle, InterruptInPipe,
+    InterruptOutPipe, TransferCancel,
 };
 use crate::control::ControlSetup;
 use crate::descriptors::{
@@ -15,7 +15,9 @@ use core::time::Duration;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use nusb::transfer::{Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Interrupt, Out, Recipient, TransferError};
+use nusb::transfer::{
+    Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Interrupt, Out, Recipient, TransferError,
+};
 
 fn map_speed(s: Option<nusb::Speed>) -> Speed {
     match s {
@@ -121,7 +123,12 @@ fn map_device_info(dev: &nusb::DeviceInfo) -> DeviceInfo {
         }]
     };
     DeviceInfo {
-        id: DeviceId { bus, address, port_path, backend_key },
+        id: DeviceId {
+            bus,
+            address,
+            port_path,
+            backend_key,
+        },
         vid: dev.vendor_id(),
         pid: dev.product_id(),
         speed: map_speed(dev.speed()),
@@ -133,7 +140,10 @@ fn map_device_info(dev: &nusb::DeviceInfo) -> DeviceInfo {
     }
 }
 
-fn snapshot_device(dev: &nusb::Device, info_base: &nusb::DeviceInfo) -> (DeviceDescriptor, DeviceInfo) {
+fn snapshot_device(
+    dev: &nusb::Device,
+    info_base: &nusb::DeviceInfo,
+) -> (DeviceDescriptor, DeviceInfo) {
     let dd = dev.device_descriptor();
     let device_descriptor = DeviceDescriptor {
         id_vendor: dd.vendor_id(),
@@ -153,12 +163,28 @@ fn snapshot_device(dev: &nusb::Device, info_base: &nusb::DeviceInfo) -> (DeviceD
                 let mut endpoints = Vec::new();
                 for ep in alt.endpoints() {
                     let (kind, direction) = match (ep.transfer_type(), ep.direction()) {
-                        (nusb::descriptors::TransferType::Bulk, nusb::transfer::Direction::In) => (TransferKind::Bulk, Dir::In),
-                        (nusb::descriptors::TransferType::Bulk, nusb::transfer::Direction::Out) => (TransferKind::Bulk, Dir::Out),
-                        (nusb::descriptors::TransferType::Interrupt, nusb::transfer::Direction::In) => (TransferKind::Interrupt, Dir::In),
-                        (nusb::descriptors::TransferType::Interrupt, nusb::transfer::Direction::Out) => (TransferKind::Interrupt, Dir::Out),
-                        (nusb::descriptors::TransferType::Isochronous, nusb::transfer::Direction::In) => (TransferKind::Isochronous, Dir::In),
-                        (nusb::descriptors::TransferType::Isochronous, nusb::transfer::Direction::Out) => (TransferKind::Isochronous, Dir::Out),
+                        (nusb::descriptors::TransferType::Bulk, nusb::transfer::Direction::In) => {
+                            (TransferKind::Bulk, Dir::In)
+                        }
+                        (nusb::descriptors::TransferType::Bulk, nusb::transfer::Direction::Out) => {
+                            (TransferKind::Bulk, Dir::Out)
+                        }
+                        (
+                            nusb::descriptors::TransferType::Interrupt,
+                            nusb::transfer::Direction::In,
+                        ) => (TransferKind::Interrupt, Dir::In),
+                        (
+                            nusb::descriptors::TransferType::Interrupt,
+                            nusb::transfer::Direction::Out,
+                        ) => (TransferKind::Interrupt, Dir::Out),
+                        (
+                            nusb::descriptors::TransferType::Isochronous,
+                            nusb::transfer::Direction::In,
+                        ) => (TransferKind::Isochronous, Dir::In),
+                        (
+                            nusb::descriptors::TransferType::Isochronous,
+                            nusb::transfer::Direction::Out,
+                        ) => (TransferKind::Isochronous, Dir::Out),
                         _ => (TransferKind::Bulk, Dir::In),
                     };
                     endpoints.push(EndpointDescriptor {
@@ -254,7 +280,9 @@ pub struct NusbDeviceHandle {
 
 impl std::fmt::Debug for NusbDeviceHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NusbDeviceHandle").field("id", &self.inner.id).finish()
+        f.debug_struct("NusbDeviceHandle")
+            .field("id", &self.inner.id)
+            .finish()
     }
 }
 
@@ -306,20 +334,31 @@ impl DeviceHandle for NusbDeviceHandle {
 
     async fn claim_interface(&self, interface: u8, alt_setting: u8) -> Result<Self::Interface> {
         self.ensure_connected()?;
-        let iface = self.inner.dev.claim_interface(interface).await.map_err(|e| {
-            let msg = e.to_string().to_ascii_lowercase();
-            if msg.contains("busy") || msg.contains("claim") {
-                UsbError::Busy(interface)
-            } else if msg.contains("access") || msg.contains("permission") {
-                UsbError::Access
-            } else if msg.contains("not found") {
-                UsbError::NoInterface { iface: interface, alt: alt_setting }
-            } else {
-                map_nusb_error(e)
-            }
-        })?;
+        let iface = self
+            .inner
+            .dev
+            .claim_interface(interface)
+            .await
+            .map_err(|e| {
+                let msg = e.to_string().to_ascii_lowercase();
+                if msg.contains("busy") || msg.contains("claim") {
+                    UsbError::Busy(interface)
+                } else if msg.contains("access") || msg.contains("permission") {
+                    UsbError::Access
+                } else if msg.contains("not found") {
+                    UsbError::NoInterface {
+                        iface: interface,
+                        alt: alt_setting,
+                    }
+                } else {
+                    map_nusb_error(e)
+                }
+            })?;
         if alt_setting != 0 {
-            iface.set_alt_setting(alt_setting).await.map_err(map_nusb_error)?;
+            iface
+                .set_alt_setting(alt_setting)
+                .await
+                .map_err(map_nusb_error)?;
         }
         Ok(NusbInterfaceHandle {
             inner: Arc::new(NusbInterfaceInner {
@@ -341,30 +380,54 @@ impl DeviceHandle for NusbDeviceHandle {
             index: setup.index,
             length: setup.length,
         };
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", target_arch = "wasm32"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android",
+            target_arch = "wasm32"
+        ))]
         {
             let data = self.inner.dev.control_in(req, timeout).await.map_err(|e| {
                 let err = map_transfer_error(e, 0);
-                if matches!(err, UsbError::Disconnected) { self.mark_disconnected(); }
+                if matches!(err, UsbError::Disconnected) {
+                    self.mark_disconnected();
+                }
                 err
             })?;
             return Ok(data);
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", target_arch = "wasm32")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android",
+            target_arch = "wasm32"
+        )))]
         {
             // Windows: control transfers must go through an interface handle.
             let iface_num = (setup.index & 0x00ff) as u8;
-            let iface = self.inner.dev.claim_interface(iface_num).await.map_err(map_nusb_error)?;
+            let iface = self
+                .inner
+                .dev
+                .claim_interface(iface_num)
+                .await
+                .map_err(map_nusb_error)?;
             let data = iface.control_in(req, timeout).await.map_err(|e| {
                 let err = map_transfer_error(e, 0);
-                if matches!(err, UsbError::Disconnected) { self.mark_disconnected(); }
+                if matches!(err, UsbError::Disconnected) {
+                    self.mark_disconnected();
+                }
                 err
             })?;
             Ok(data)
         }
     }
 
-    async fn control_out(&self, setup: ControlSetup, data: &[u8], timeout: Duration) -> Result<usize> {
+    async fn control_out(
+        &self,
+        setup: ControlSetup,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<usize> {
         self.ensure_connected()?;
         let req = ControlOut {
             control_type: control_type(setup.request_type),
@@ -375,22 +438,45 @@ impl DeviceHandle for NusbDeviceHandle {
             data,
         };
         let len = data.len();
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", target_arch = "wasm32"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android",
+            target_arch = "wasm32"
+        ))]
         {
-            self.inner.dev.control_out(req, timeout).await.map_err(|e| {
-                let err = map_transfer_error(e, 0);
-                if matches!(err, UsbError::Disconnected) { self.mark_disconnected(); }
-                err
-            })?;
+            self.inner
+                .dev
+                .control_out(req, timeout)
+                .await
+                .map_err(|e| {
+                    let err = map_transfer_error(e, 0);
+                    if matches!(err, UsbError::Disconnected) {
+                        self.mark_disconnected();
+                    }
+                    err
+                })?;
             return Ok(len);
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", target_arch = "wasm32")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android",
+            target_arch = "wasm32"
+        )))]
         {
             let iface_num = (setup.index & 0x00ff) as u8;
-            let iface = self.inner.dev.claim_interface(iface_num).await.map_err(map_nusb_error)?;
+            let iface = self
+                .inner
+                .dev
+                .claim_interface(iface_num)
+                .await
+                .map_err(map_nusb_error)?;
             iface.control_out(req, timeout).await.map_err(|e| {
                 let err = map_transfer_error(e, 0);
-                if matches!(err, UsbError::Disconnected) { self.mark_disconnected(); }
+                if matches!(err, UsbError::Disconnected) {
+                    self.mark_disconnected();
+                }
                 err
             })?;
             Ok(len)
@@ -444,7 +530,11 @@ impl InterfaceHandle for NusbInterfaceHandle {
         self.inner.number
     }
     fn alt_setting(&self) -> u8 {
-        *self.inner.alt_setting.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .inner
+            .alt_setting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn bulk_in(&self, address: u8, _max_packet: u16) -> Result<Self::BulkIn> {
@@ -489,16 +579,32 @@ impl InterfaceHandle for NusbInterfaceHandle {
     }
 
     async fn clear_halt(&self, address: u8) -> Result<()> {
-        if let Ok(mut ep) = self.with_iface(|iface| iface.endpoint::<Bulk, In>(address).map_err(|e| map_open_ep_error(address, e))) {
+        if let Ok(mut ep) = self.with_iface(|iface| {
+            iface
+                .endpoint::<Bulk, In>(address)
+                .map_err(|e| map_open_ep_error(address, e))
+        }) {
             return ep.clear_halt().await.map_err(map_nusb_error);
         }
-        if let Ok(mut ep) = self.with_iface(|iface| iface.endpoint::<Bulk, Out>(address).map_err(|e| map_open_ep_error(address, e))) {
+        if let Ok(mut ep) = self.with_iface(|iface| {
+            iface
+                .endpoint::<Bulk, Out>(address)
+                .map_err(|e| map_open_ep_error(address, e))
+        }) {
             return ep.clear_halt().await.map_err(map_nusb_error);
         }
-        if let Ok(mut ep) = self.with_iface(|iface| iface.endpoint::<Interrupt, In>(address).map_err(|e| map_open_ep_error(address, e))) {
+        if let Ok(mut ep) = self.with_iface(|iface| {
+            iface
+                .endpoint::<Interrupt, In>(address)
+                .map_err(|e| map_open_ep_error(address, e))
+        }) {
             return ep.clear_halt().await.map_err(map_nusb_error);
         }
-        if let Ok(mut ep) = self.with_iface(|iface| iface.endpoint::<Interrupt, Out>(address).map_err(|e| map_open_ep_error(address, e))) {
+        if let Ok(mut ep) = self.with_iface(|iface| {
+            iface
+                .endpoint::<Interrupt, Out>(address)
+                .map_err(|e| map_open_ep_error(address, e))
+        }) {
             return ep.clear_halt().await.map_err(map_nusb_error);
         }
         Err(UsbError::NoEndpoint { addr: address })
@@ -519,7 +625,11 @@ impl InterfaceHandle for NusbInterfaceHandle {
             iface.set_alt_setting(alt)
         };
         fut.await.map_err(map_nusb_error)?;
-        *self.inner.alt_setting.lock().unwrap_or_else(|e| e.into_inner()) = alt;
+        *self
+            .inner
+            .alt_setting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = alt;
         Ok(())
     }
 
@@ -582,7 +692,9 @@ pub struct NusbBulkIn {
 }
 impl std::fmt::Debug for NusbBulkIn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NusbBulkIn").field("address", &self.inner.address).finish()
+        f.debug_struct("NusbBulkIn")
+            .field("address", &self.inner.address)
+            .finish()
     }
 }
 impl BulkInPipe for NusbBulkIn {
@@ -626,7 +738,10 @@ impl BulkInPipe for NusbBulkIn {
         match res {
             Ok(Ok((out, n))) => (out, Ok(n)),
             Ok(Err((out, err))) => (out, Err(err)),
-            Err(e) => (Vec::new(), Err(UsbError::Backend(format!("transfer task join error: {e}")))),
+            Err(e) => (
+                Vec::new(),
+                Err(UsbError::Backend(format!("transfer task join error: {e}"))),
+            ),
         }
     }
     fn cancel_all(&self) {
@@ -643,7 +758,9 @@ pub struct NusbBulkOut {
 }
 impl std::fmt::Debug for NusbBulkOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NusbBulkOut").field("address", &self.inner.address).finish()
+        f.debug_struct("NusbBulkOut")
+            .field("address", &self.inner.address)
+            .finish()
     }
 }
 impl BulkOutPipe for NusbBulkOut {
@@ -679,7 +796,10 @@ impl BulkOutPipe for NusbBulkOut {
         match res {
             Ok(Ok((out, n))) => (out, Ok(n)),
             Ok(Err((out, err))) => (out, Err(err)),
-            Err(e) => (Vec::new(), Err(UsbError::Backend(format!("transfer task join error: {e}")))),
+            Err(e) => (
+                Vec::new(),
+                Err(UsbError::Backend(format!("transfer task join error: {e}"))),
+            ),
         }
     }
     fn cancel_all(&self) {
@@ -696,7 +816,9 @@ pub struct NusbInterruptIn {
 }
 impl std::fmt::Debug for NusbInterruptIn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NusbInterruptIn").field("address", &self.inner.address).finish()
+        f.debug_struct("NusbInterruptIn")
+            .field("address", &self.inner.address)
+            .finish()
     }
 }
 impl InterruptInPipe for NusbInterruptIn {
@@ -728,19 +850,27 @@ impl InterruptInPipe for NusbInterruptIn {
                 }
                 Err(e) => {
                     let err = map_transfer_error(e, inner.address);
-                    if matches!(err, UsbError::Disconnected) { inner.disconnected.store(true, Ordering::Release); }
+                    if matches!(err, UsbError::Disconnected) {
+                        inner.disconnected.store(true, Ordering::Release);
+                    }
                     Err((buf, err))
                 }
             }
-        }).await;
+        })
+        .await;
         match res {
             Ok(Ok((out, n))) => (out, Ok(n)),
             Ok(Err((out, err))) => (out, Err(err)),
-            Err(e) => (Vec::new(), Err(UsbError::Backend(format!("transfer task join error: {e}")))),
+            Err(e) => (
+                Vec::new(),
+                Err(UsbError::Backend(format!("transfer task join error: {e}"))),
+            ),
         }
     }
     fn cancel_all(&self) {
-        if let Ok(mut ep) = self.inner.endpoint.lock() { ep.cancel_all(); }
+        if let Ok(mut ep) = self.inner.endpoint.lock() {
+            ep.cancel_all();
+        }
     }
 }
 
@@ -750,7 +880,9 @@ pub struct NusbInterruptOut {
 }
 impl std::fmt::Debug for NusbInterruptOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NusbInterruptOut").field("address", &self.inner.address).finish()
+        f.debug_struct("NusbInterruptOut")
+            .field("address", &self.inner.address)
+            .finish()
     }
 }
 impl InterruptOutPipe for NusbInterruptOut {
@@ -774,19 +906,27 @@ impl InterruptOutPipe for NusbInterruptOut {
                 Ok(()) => Ok((buf, completion.actual_len)),
                 Err(e) => {
                     let err = map_transfer_error(e, inner.address);
-                    if matches!(err, UsbError::Disconnected) { inner.disconnected.store(true, Ordering::Release); }
+                    if matches!(err, UsbError::Disconnected) {
+                        inner.disconnected.store(true, Ordering::Release);
+                    }
                     Err((buf, err))
                 }
             }
-        }).await;
+        })
+        .await;
         match res {
             Ok(Ok((out, n))) => (out, Ok(n)),
             Ok(Err((out, err))) => (out, Err(err)),
-            Err(e) => (Vec::new(), Err(UsbError::Backend(format!("transfer task join error: {e}")))),
+            Err(e) => (
+                Vec::new(),
+                Err(UsbError::Backend(format!("transfer task join error: {e}"))),
+            ),
         }
     }
     fn cancel_all(&self) {
-        if let Ok(mut ep) = self.inner.endpoint.lock() { ep.cancel_all(); }
+        if let Ok(mut ep) = self.inner.endpoint.lock() {
+            ep.cancel_all();
+        }
     }
 }
 
@@ -824,14 +964,14 @@ impl HotplugWatch for NusbHotplugWatch {
                     })
                 }
             };
-            let matches = self.filters.is_empty() || self.filters.iter().any(|f| match &mapped {
-                HotplugEvent::Arrived(info) => f.matches(info),
-                HotplugEvent::Left(_) => true,
-            });
+            let matches = self.filters.is_empty()
+                || self.filters.iter().any(|f| match &mapped {
+                    HotplugEvent::Arrived(info) => f.matches(info),
+                    HotplugEvent::Left(_) => true,
+                });
             if matches {
                 return Some(mapped);
             }
         }
     }
 }
-

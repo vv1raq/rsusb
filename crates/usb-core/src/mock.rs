@@ -1,4 +1,4 @@
-﻿use crate::backend::{
+use crate::backend::{
     Backend, BulkInPipe, BulkOutPipe, DeviceHandle, HotplugWatch as HotplugWatchTrait,
     InterfaceHandle, InterruptInPipe, InterruptOutPipe,
 };
@@ -579,4 +579,3 @@ impl crate::endpoint::Endpoint<MockBackend, crate::endpoint::Bulk, crate::endpoi
         }
     }
 }
-

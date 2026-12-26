@@ -38,8 +38,8 @@
 use core::time::Duration;
 use usb_core::backend::Backend;
 use usb_core::control::{ControlRequest, Recipient, RequestType};
-use usb_core::device::{UsbDevice, state};
 use usb_core::descriptors::{Dir, TransferKind};
+use usb_core::device::{UsbDevice, state};
 use usb_core::endpoint::{Bulk, Endpoint, In, Out};
 use usb_core::interface::{Interface, state as iface_state};
 use usb_core::{Host, Result, UsbError};
@@ -52,17 +52,15 @@ pub const PIDS: &[u16] = &[
     0x7522, // CH340
     0x7523, // CH341
     0x5523, // CH341 / CH340 (some OEM variants)
-    0xE523,
-    0x55D2,
-    0x55D3,
+    0xE523, 0x55D2, 0x55D3,
 ];
 
 /// Vendor requests (WCH CH34x).
 const REQ_READ_VERSION: u8 = 0x5F; // read chip version
-const REQ_WRITE_UART: u8 = 0x9A;   // write UART config (baud + LCR + divisor registers)
-const REQ_WRITE_REG0: u8 = 0xA1;   // device init / register 0 (line control enable)
-const REQ_WRITE_MODEM: u8 = 0xA4;  // set modem control lines (RTS/DTR/break)
-const REQ_READ_MODEM: u8 = 0xA5;   // read modem + line status
+const REQ_WRITE_UART: u8 = 0x9A; // write UART config (baud + LCR + divisor registers)
+const REQ_WRITE_REG0: u8 = 0xA1; // device init / register 0 (line control enable)
+const REQ_WRITE_MODEM: u8 = 0xA4; // set modem control lines (RTS/DTR/break)
+const REQ_READ_MODEM: u8 = 0xA5; // read modem + line status
 
 /// UART register selectors used with [`REQ_WRITE_UART`].
 #[allow(dead_code)]
@@ -290,9 +288,7 @@ impl<B: Backend> Ch340<B> {
         let info = infos
             .iter()
             .find(|d| {
-                d.vid == VID_WCH
-                    && PIDS.contains(&d.pid)
-                    && d.serial.as_deref() == Some(serial)
+                d.vid == VID_WCH && PIDS.contains(&d.pid) && d.serial.as_deref() == Some(serial)
             })
             .ok_or(UsbError::NotFound("CH34x device with matching serial"))?;
         Self::open_id(host, &info.id).await
@@ -348,10 +344,7 @@ impl<B: Backend> Ch340<B> {
     }
 
     /// Configure UART line parameters (baud, parity, stop bits, data bits).
-    pub async fn set_config(
-        &mut self,
-        cfg: SerialConfig,
-    ) -> std::result::Result<(), Ch34xError> {
+    pub async fn set_config(&mut self, cfg: SerialConfig) -> std::result::Result<(), Ch34xError> {
         let (baud_div, baud_mod) = encode_baud(self.clock, cfg.baud)?;
         let lcr = encode_lcr(cfg);
 
@@ -400,7 +393,8 @@ impl<B: Backend> Ch340<B> {
         } else {
             self.modem_lines &= !0x01;
         }
-        self.vendor_write(REQ_WRITE_MODEM, u16::from(self.modem_lines), 0).await
+        self.vendor_write(REQ_WRITE_MODEM, u16::from(self.modem_lines), 0)
+            .await
     }
 
     /// Set the DTR line state.
@@ -414,7 +408,8 @@ impl<B: Backend> Ch340<B> {
         } else {
             self.modem_lines &= !0x02;
         }
-        self.vendor_write(REQ_WRITE_MODEM, u16::from(self.modem_lines), 0).await
+        self.vendor_write(REQ_WRITE_MODEM, u16::from(self.modem_lines), 0)
+            .await
     }
 
     /// Assert or de-assert the break condition on the TX line.
@@ -424,14 +419,19 @@ impl<B: Backend> Ch340<B> {
         } else {
             self.modem_lines &= !0x08;
         }
-        self.vendor_write(REQ_WRITE_MODEM, u16::from(self.modem_lines), 0).await
+        self.vendor_write(REQ_WRITE_MODEM, u16::from(self.modem_lines), 0)
+            .await
     }
 
     /// Set both DTR and RTS at once (preserving any break state).
     ///
     /// CH34x modem control lines are active-low on the wire; bits are written
     /// directly so that `true` asserts the line.
-    pub async fn set_modem_control(&mut self, dtr: bool, rts: bool) -> std::result::Result<(), Ch34xError> {
+    pub async fn set_modem_control(
+        &mut self,
+        dtr: bool,
+        rts: bool,
+    ) -> std::result::Result<(), Ch34xError> {
         let mut lines = self.modem_lines & 0x08; // keep break bit
         if dtr {
             lines |= 0x02;
@@ -440,7 +440,8 @@ impl<B: Backend> Ch340<B> {
             lines |= 0x01;
         }
         self.modem_lines = lines;
-        self.vendor_write(REQ_WRITE_MODEM, u16::from(lines), 0).await
+        self.vendor_write(REQ_WRITE_MODEM, u16::from(lines), 0)
+            .await
     }
 
     /// Read combined modem + line status (vendor request 0xA5).
@@ -506,7 +507,8 @@ impl<B: Backend> Ch340<B> {
 
         // Device init sequence (WCH reference / Linux ch341 driver):
         // 1. Write 0xA1 with wValue=0x18 to enable UART register access.
-        self.vendor_write(REQ_WRITE_REG0, CH34X_REG_18_ENABLE, 0).await?;
+        self.vendor_write(REQ_WRITE_REG0, CH34X_REG_18_ENABLE, 0)
+            .await?;
         // 2. Reset modem control lines to a known state.
         let _ = self.vendor_write(REQ_WRITE_MODEM, 0, 0).await;
         Ok(())
@@ -667,15 +669,15 @@ fn encode_lcr(cfg: SerialConfig) -> u8 {
 mod tests {
     use super::*;
     use usb_core::descriptors::{Dir, TransferKind};
-    use usb_core::mock::{ep, simple_device, MockBackend};
+    use usb_core::mock::{MockBackend, ep, simple_device};
 
     fn build_ch341_device() -> (MockBackend, usb_core::device::DeviceId) {
         let endpoints = vec![
             ep(0x82, TransferKind::Bulk, Dir::In, 64),
             ep(0x02, TransferKind::Bulk, Dir::Out, 64),
         ];
-        let device = simple_device(0x1A86, 0x7523, endpoints)
-            .push_control_in_response(vec![0x01, 0x00]); // version: CH340-compatible
+        let device =
+            simple_device(0x1A86, 0x7523, endpoints).push_control_in_response(vec![0x01, 0x00]); // version: CH340-compatible
         let backend = MockBackend::new();
         let id = backend.add_device(device);
         (backend, id)
