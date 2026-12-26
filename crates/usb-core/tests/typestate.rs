@@ -101,3 +101,26 @@ async fn wrong_direction_is_rejected_at_runtime_by_descriptor_check() {
     let err = iface.endpoint::<Bulk, Out>(usb_core::EndpointAddr::new(0x82));
     assert!(matches!(err, Err(usb_core::UsbError::NoEndpoint { .. })));
 }
+
+#[tokio::test]
+async fn hotplug_watch_reports_arrived_and_left() {
+    let backend = MockBackend::new();
+    let host = Host::from_backend(backend.clone());
+    let mut watch = host.watch(vec![]).expect("watch");
+
+    let dev = mock::simple_device(0x1234, 0x5678, vec![]);
+    let id = backend.add_device(dev);
+
+    let ev = usb_core::backend::HotplugWatch::next(&mut watch).await.unwrap();
+    match ev {
+        usb_core::HotplugEvent::Arrived(info) => assert_eq!(info.id, id),
+        other => panic!("expected Arrived, got {other:?}"),
+    }
+
+    backend.remove_device(&id);
+    let ev = usb_core::backend::HotplugWatch::next(&mut watch).await.unwrap();
+    match ev {
+        usb_core::HotplugEvent::Left(gone) => assert_eq!(gone, id),
+        other => panic!("expected Left, got {other:?}"),
+    }
+}
