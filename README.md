@@ -255,6 +255,48 @@ logic.stop();
 Notes:
 - Logic 16 / Logic Pro devices use different protocols (including FPGA bitstream flows) and are not handled by this driver.
 
+## ST-Link driver
+
+See [`crates/usb-drivers/src/stlink/mod.rs`](crates/usb-drivers/src/stlink/mod.rs).
+
+Production-ready USB transport/core command driver for **ST-Link V2 / V2-1 / V3** debug probes (VID `0x0483`, supported debug PIDs).
+
+Features:
+- Open by first supported probe / `DeviceId` / serial
+- PID-aware endpoint selection (V2 vs V2-1/V3 layouts) with descriptor autodiscovery fallback
+- Probe queries: firmware/version bytes, current mode, target voltage (ADC + millivolts)
+- Debug session control: enter/exit debug (SWD/JTAG), exit DFU, force debug, reset target, debug status
+- Core debug access: read core ID, read/write 32-bit DP/AP debug registers
+- 32-bit memory access: `read_mem32` / `write_mem32` (alignment checks, status parsing)
+- Explicit status mapping and errors (`StLinkError::{Status, Protocol, UnsupportedVariant, NoEndpoints, Usb}`)
+
+```rust
+use usb_core::Host;
+use usb_drivers::stlink::{DebugMode, StLink};
+
+# async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+let host = Host::new()?;
+let mut st = StLink::open_first(&host).await?;
+st.set_timeout(std::time::Duration::from_secs(1));
+
+let ver = st.get_version().await?;
+let mv = st.get_target_voltage_millivolts().await?;
+println!("stlink v{}, jtag {}, target {} mV", ver.stlink, ver.jtag, mv);
+
+st.enter_debug(DebugMode::Swd).await?;
+let core_id = st.read_core_id().await?;
+let dhcsr = st.read_debug_reg(0xE000_EDF0).await?; // example addr usage via debug reg API
+let _ = (core_id, dhcsr);
+
+let word = st.read_mem32(0x2000_0000).await?;
+st.write_mem32(0x2000_0000, word).await?;
+st.exit_debug().await?;
+# Ok(()) }
+```
+
+Notes:
+- This is a transport/core-command layer (suitable for building a higher-level debug stack). SWO streaming, bulk memory transfers, AP/DP caching, and flash programming are intentionally out of scope.
+
 ## CLI commands
 
 ```text
@@ -312,7 +354,7 @@ Standard GET_DESCRIPTOR (device)
 | 3. Hotplug robustness | disconnect race tests, in-flight cancel on remove, id stability | M | Needs real-device soak tests |
 | 4. CH340 driver | handshake, baud/LCR encoding variants, read/write API, example | M | Baud formula differs by CH340G/N/K/E |
 | 5. FTDI driver | UART + MPSSE, modem/flow/latency control, status-byte stripping, multi-port FT2232/4232 (mock-tested) | M/L | Chip-type baud base differences handled (H-series + legacy) |
-| 6. ST-Link | V2/V3 endpoint selection, SWD enter/readreg, status parsing | L | Protocol versions/firmware quirks |
+| 6. ST-Link | V2/V2-1/V3 USB transport, mode/voltage/version, SWD/JTAG enter, DP/AP reg + 32-bit mem access (mock-tested) | L | Core command transport done; no SWO/bulk-mem/flash yet |
 | 7. Saleae | Logic 8 (FX2/fx2lafw) capture/config/status, autodetect endpoint, mock-tested | M/L | Logic 16/Pro use different protocol (not implemented) |
 | 8. CLI/TUI | list/tree/watch/json, control decode, TUI polish | S/M | Scriptable first |
 | 9. Isochronous | nusb/platform iso queues, buffer ring, missed-packet policy | L | Most platform-specific part |
