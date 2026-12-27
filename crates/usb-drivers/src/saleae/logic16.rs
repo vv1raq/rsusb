@@ -251,6 +251,7 @@ pub struct Logic16<B: Backend> {
     eeprom_data: [u8; 8],
     config: Option<Logic16Config>,
     last_overflow: bool,
+    decoder: std::sync::Mutex<Option<SampleDecoder>>,
 }
 
 impl<B: Backend> Logic16<B> {
@@ -293,6 +294,7 @@ impl<B: Backend> Logic16<B> {
             eeprom_data: [0; 8],
             config: None,
             last_overflow: false,
+            decoder: std::sync::Mutex::new(None),
         })
     }
 
@@ -367,6 +369,9 @@ impl<B: Backend> Logic16<B> {
         if self.initialized && self.voltage == voltage {
             return Ok(());
         }
+        // Drop the initialized flag before touching the device so a failure
+        // part-way through leaves the object needing a full re-initialization.
+        self.initialized = false;
 
         self.abort_acquisition_sync().await?;
         self.eeprom_data = {
@@ -604,8 +609,15 @@ impl<B: Backend> Logic16<B> {
         channels: u16,
     ) -> std::result::Result<(usize, usize), Logic16Error> {
         let n = self.read_samples(raw).await.map_err(Logic16Error::Usb)?;
-        let mut dec = SampleDecoder::new(channels)?;
-        let m = dec.decode(&raw[..n], decoded)?;
+        let mut guard = self.decoder.lock().expect("decoder mutex poisoned");
+        if guard
+            .as_ref()
+            .is_none_or(|decoder| decoder.channel_mask() != channels)
+        {
+            *guard = Some(SampleDecoder::new(channels)?);
+        }
+        let decoder = guard.as_mut().expect("decoder initialized above");
+        let m = decoder.decode(&raw[..n], decoded)?;
         Ok((n, m))
     }
 
@@ -760,14 +772,19 @@ fn resolve_endpoints<B: Backend>(
         }
         match ep.direction {
             Dir::Out if out.is_none() => out = Some(ep.address),
-            Dir::In => ins.push(ep.address),
+            Dir::In => ins.push((ep.address, ep.max_packet_size)),
             _ => {}
         }
     }
-    match (out, ins.as_slice()) {
-        (Some(out), [cmd, data, ..]) => Ok((out, *cmd, *data)),
-        _ => Err(Logic16Error::NoEndpoints),
+    if let Some(out) = out
+        && ins.len() >= 2
+    {
+        // The command endpoint has the smaller max packet size (64 bytes);
+        // the sample stream endpoint uses a larger packet size.
+        ins.sort_by_key(|&(_, packet_size)| packet_size);
+        return Ok((out, ins[0].0, ins[1].0));
     }
+    Err(Logic16Error::NoEndpoints)
 }
 
 fn encode_sample_rate(rate: u32) -> std::result::Result<(bool, u32), Logic16Error> {
@@ -888,12 +905,14 @@ impl SampleDecoder {
         let mut combined = std::mem::take(&mut self.pending);
         combined.extend_from_slice(raw);
         let group_len = 2 * self.channel_masks.len();
+        let mut offset = 0;
         let mut written = 0;
 
-        while combined.len() >= group_len && written + 32 <= out.len() {
+        while combined.len() - offset >= group_len && written + 32 <= out.len() {
             let mut channel_data = [0u16; 16];
             for (idx, mask) in self.channel_masks.iter().enumerate() {
-                let word = u16::from_le_bytes([combined[2 * idx], combined[2 * idx + 1]]);
+                let base = offset + 2 * idx;
+                let word = u16::from_le_bytes([combined[base], combined[base + 1]]);
                 let mut bits = word;
                 for ch in (0..16).rev() {
                     if bits & 1 != 0 {
@@ -906,9 +925,9 @@ impl SampleDecoder {
                 out[written..written + 2].copy_from_slice(&value.to_le_bytes());
                 written += 2;
             }
-            combined.drain(..group_len);
+            offset += group_len;
         }
-        self.pending = combined;
+        self.pending = combined.split_off(offset);
         Ok(written)
     }
 }

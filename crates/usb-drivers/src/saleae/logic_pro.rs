@@ -171,6 +171,11 @@ pub async fn upload_fx3_firmware<B: Backend>(
         last_final = part_final;
     }
 
+    if offset != firmware.len() {
+        return Err(LogicProError::Firmware(
+            "trailing bytes after FX3 firmware header",
+        ));
+    }
     if last_final == 0 || last_part_size != 0 {
         return Err(LogicProError::Firmware("FX3 firmware missing final part"));
     }
@@ -238,6 +243,7 @@ pub struct LogicPro<B: Backend> {
     serial: [u8; 8],
     firmware_version: Option<String>,
     config: Option<LogicProConfig>,
+    decoder: std::sync::Mutex<Option<SampleDecoder>>,
 }
 
 impl<B: Backend> LogicPro<B> {
@@ -281,6 +287,7 @@ impl<B: Backend> LogicPro<B> {
             serial: [0; 8],
             firmware_version: None,
             config: None,
+            decoder: std::sync::Mutex::new(None),
         })
     }
 
@@ -342,6 +349,9 @@ impl<B: Backend> LogicPro<B> {
         &mut self,
         bitstream: Option<&[u8]>,
     ) -> std::result::Result<(), LogicProError> {
+        // Any partial initialization leaves the device in an unknown state; do
+        // not report it as initialized if a step below fails.
+        self.initialized = false;
         self.reseed().await?;
         self.firmware_version = Some(self.get_firmware_version().await?);
 
@@ -508,6 +518,11 @@ impl<B: Backend> LogicPro<B> {
         address: u16,
         len: u8,
     ) -> std::result::Result<Vec<u8>, LogicProError> {
+        if len == 0 || len > 128 {
+            return Err(LogicProError::InvalidConfig(
+                "EEPROM read length must be 1..=128 bytes",
+            ));
+        }
         self.transact(
             &[
                 0x00,
@@ -550,15 +565,15 @@ impl<B: Backend> LogicPro<B> {
         }
 
         let _random = self
-            .crypto_command(&[0x03, 0x07, 0x1B, 0x00, 0x00, 0x00, 0x24, 0xCD], 32, 34)
+            .crypto_command(&[0x03, 0x07, 0x1B, 0x00, 0x00, 0x00, 0x24, 0xCD], 32)
             .await?;
         let mut nonce_req = [0u8; 28];
         nonce_req[..6].copy_from_slice(&[0x03, 0x1B, 0x16, 0x00, 0x00, 0x00]);
         nonce_req[26..28].copy_from_slice(&[0x7D, 0xE0]);
-        let (_nonce1, _) = self.crypto_command(&nonce_req, 32, 34).await?;
-        let (nonce, _) = self.crypto_command(&nonce_req, 32, 34).await?;
+        let (_nonce1, _) = self.crypto_command(&nonce_req, 32).await?;
+        let (nonce, _) = self.crypto_command(&nonce_req, 32).await?;
         let (_sig, sig_crc) = self
-            .crypto_command(&[0x03, 0x07, 0x41, 0x80, 0x00, 0x00, 0x28, 0x05], 64, 66)
+            .crypto_command(&[0x03, 0x07, 0x41, 0x80, 0x00, 0x00, 0x28, 0x05], 64)
             .await?;
 
         let mut lfsr = 0u32;
@@ -602,8 +617,15 @@ impl<B: Backend> LogicPro<B> {
         channels: u16,
     ) -> std::result::Result<(usize, usize), LogicProError> {
         let n = self.read_samples(raw).await.map_err(LogicProError::Usb)?;
-        let mut dec = SampleDecoder::new(channels)?;
-        let m = dec.decode(&raw[..n], decoded)?;
+        let mut guard = self.decoder.lock().expect("decoder mutex poisoned");
+        if guard
+            .as_ref()
+            .is_none_or(|decoder| decoder.channel_mask() != channels)
+        {
+            *guard = Some(SampleDecoder::new(channels)?);
+        }
+        let decoder = guard.as_mut().expect("decoder initialized above");
+        let m = decoder.decode(&raw[..n], decoded)?;
         Ok((n, m))
     }
 
@@ -684,25 +706,35 @@ impl<B: Backend> LogicPro<B> {
         Ok(())
     }
 
-    /// Execute a crypto-chip command and return `data_len` result bytes plus any
-    /// trailing CRC/status bytes.
+    /// Execute a crypto-chip command and return `data_len` result bytes plus the
+    /// 2 trailing CRC bytes.
+    ///
+    /// Per the Logic Pro protocol (and libsigrok), the I2C payload has the
+    /// layout `[status/header, data (data_len), crc (2)]`, so the I2C read
+    /// requests `3 + data_len` bytes. Short or oversized replies are rejected
+    /// rather than silently zero-padded.
     async fn crypto_command(
         &mut self,
         cmd: &[u8],
         data_len: usize,
-        total_len: usize,
     ) -> std::result::Result<(Vec<u8>, Vec<u8>), LogicProError> {
+        if data_len > 128 - 3 {
+            return Err(LogicProError::InvalidConfig(
+                "crypto response too large for I2C read",
+            ));
+        }
         self.i2c_write(cmd).await?;
         if !self.crypto_delay.is_zero() {
             tokio::time::sleep(self.crypto_delay).await;
         }
-        let read_len = total_len.max(data_len);
-        let reply = self.i2c_read((1 + read_len) as u8).await?;
-        if reply.len() < data_len {
-            return Err(LogicProError::Protocol("short crypto response"));
+        let payload_len = data_len + 3;
+        let reply = self.i2c_read(payload_len as u8).await?;
+        if reply.len() != payload_len {
+            return Err(LogicProError::Protocol("unexpected crypto response length"));
         }
-        let split = data_len.min(reply.len());
-        Ok((reply[..split].to_vec(), reply[split..].to_vec()))
+        let data = reply[1..1 + data_len].to_vec();
+        let crc = reply[1 + data_len..].to_vec();
+        Ok((data, crc))
     }
 
     /// Execute an encrypted command transaction on EP1 and decrypt the response.
@@ -756,14 +788,19 @@ fn resolve_endpoints<B: Backend>(
         }
         match ep.direction {
             Dir::Out if out.is_none() => out = Some(ep.address),
-            Dir::In => ins.push(ep.address),
+            Dir::In => ins.push((ep.address, ep.max_packet_size)),
             _ => {}
         }
     }
-    match (out, ins.as_slice()) {
-        (Some(out), [cmd, data, ..]) => Ok((out, *cmd, *data)),
-        _ => Err(LogicProError::NoEndpoints),
+    if let Some(out) = out
+        && ins.len() >= 2
+    {
+        // The command endpoint has the smaller max packet size (64 bytes);
+        // the sample stream endpoint uses a larger packet size.
+        ins.sort_by_key(|&(_, packet_size)| packet_size);
+        return Ok((out, ins[0].0, ins[1].0));
     }
+    Err(LogicProError::NoEndpoints)
 }
 
 async fn read_exact_ep<B: Backend>(
@@ -832,16 +869,18 @@ impl SampleDecoder {
         let mut combined = std::mem::take(&mut self.pending);
         combined.extend_from_slice(raw);
         let group_len = 4 * self.channel_masks.len();
+        let mut offset = 0;
         let mut written = 0;
 
-        while combined.len() >= group_len && written + 64 <= out.len() {
+        while combined.len() - offset >= group_len && written + 64 <= out.len() {
             let mut samples = [0u16; 32];
             for (idx, mask) in self.channel_masks.iter().enumerate() {
+                let base = offset + 4 * idx;
                 let word = u32::from_le_bytes([
-                    combined[4 * idx],
-                    combined[4 * idx + 1],
-                    combined[4 * idx + 2],
-                    combined[4 * idx + 3],
+                    combined[base],
+                    combined[base + 1],
+                    combined[base + 2],
+                    combined[base + 3],
                 ]);
                 for (sample_index, dst) in samples.iter_mut().enumerate() {
                     if (word >> (31 - sample_index)) & 1 != 0 {
@@ -853,9 +892,9 @@ impl SampleDecoder {
                 out[written..written + 2].copy_from_slice(&value.to_le_bytes());
                 written += 2;
             }
-            combined.drain(..group_len);
+            offset += group_len;
         }
-        self.pending = combined;
+        self.pending = combined.split_off(offset);
         Ok(written)
     }
 }
@@ -991,30 +1030,15 @@ mod tests {
         ];
         // crypto_random
         prepare_specs.push(Some(vec![0x02]));
-        prepare_specs.push(Some({
-            let mut v = vec![0x02];
-            v.extend(std::iter::repeat_n(0xABu8, 32));
-            v.extend([0x12, 0x34, 0x00]);
-            v
-        }));
+        prepare_specs.push(Some({ let mut v=vec![0x02,0x00]; v.extend(std::iter::repeat_n(0xABu8,32)); v.extend([0x12,0x34]); v }));
         // crypto_nonce x2
         for _ in 0..2 {
             prepare_specs.push(Some(vec![0x02]));
-            prepare_specs.push(Some({
-                let mut v = vec![0x02];
-                v.extend(0u8..32);
-                v.extend([0x00, 0x00, 0x00]);
-                v
-            }));
+            prepare_specs.push(Some({ let mut v=vec![0x02,0x00]; v.extend(0u8..32); v.extend([0x55,0x66]); v }));
         }
         // crypto_sign
         prepare_specs.push(Some(vec![0x02]));
-        prepare_specs.push(Some({
-            let mut v = vec![0x02];
-            v.extend(std::iter::repeat_n(0xCDu8, 64));
-            v.extend([0x7D, 0xE0, 0x00]);
-            v
-        }));
+        prepare_specs.push(Some({ let mut v=vec![0x02,0x00]; v.extend(std::iter::repeat_n(0xCDu8,64)); v.extend([0x7D,0xE0]); v }));
         // prepare register writes + start capture command
         prepare_specs.push(ack()); // write_reg 0x15 0x03
         prepare_specs.push(ack()); // write_regs unknown
@@ -1030,6 +1054,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(logic.config().unwrap().channels, 0x0003);
+        // LFSR is seeded from nonce bytes and signature CRC during authenticate().
         assert_ne!(logic.cipher_state(), 0);
 
         enqueue_replies(

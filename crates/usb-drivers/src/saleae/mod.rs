@@ -184,7 +184,7 @@ impl<B: Backend> Logic<B> {
         }
 
         let iface = dev.claim_interface(0).await?.activate_default().await?;
-        let ep_in_addr = find_bulk_in_endpoint(&iface).unwrap_or(0x82);
+        let ep_in_addr = find_bulk_in_endpoint(&iface).ok_or(SaleaeError::NoEndpoint)?;
         let ep_in = iface.bulk_in(ep_in_addr)?;
 
         Ok(Self {
