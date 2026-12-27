@@ -1088,7 +1088,6 @@ impl<B: Backend> StLink<B> {
         status_result(status)
     }
 
-
     // -----------------------------
     // SWD / DP / AP session manager
     // -----------------------------
@@ -1101,6 +1100,78 @@ impl<B: Backend> StLink<B> {
     /// Read AP identification register (IDR, bank 0xF).
     pub async fn ap_read_idr(&self, ap: u8) -> std::result::Result<u32, StLinkError> {
         self.mem_ap_read(ap, MemApReg::Idr).await
+    }
+
+    /// Clear sticky DP error flags (ABORT write) and invalidate cached SELECT.
+    pub async fn dp_clear_sticky_errors(&self) -> std::result::Result<(), StLinkError> {
+        // ABORT: clear STKCMPCLR/STKERRCLR/WDERRCLR/ORUNERRCLR
+        self.dp_write(DpReg::DpIdrAbort, 0x0000_001E).await?;
+        let _ = self.dp_read(DpReg::RdBuff).await;
+        Ok(())
+    }
+
+    /// Read DP RDBUFF.
+    pub async fn dp_read_rdbuff(&self) -> std::result::Result<u32, StLinkError> {
+        self.dp_read(DpReg::RdBuff).await
+    }
+
+    /// Read a DP/AP register with WAIT retry and sticky-error recovery.
+    pub async fn read_debug_reg_robust(
+        &self,
+        addr: u16,
+        retries: usize,
+    ) -> std::result::Result<u32, StLinkError> {
+        let mut attempts = 0usize;
+        loop {
+            match self.read_debug_reg(addr).await {
+                Ok(v) => return Ok(v),
+                Err(StLinkError::Status { status, .. })
+                    if matches!(status, STATUS_AP_WAIT | STATUS_DP_WAIT) && attempts < retries =>
+                {
+                    attempts += 1;
+                }
+                Err(StLinkError::Status { status, .. })
+                    if matches!(
+                        status,
+                        STATUS_AP_FAULT | STATUS_AP_ERROR | STATUS_DP_FAULT | STATUS_DP_ERROR
+                    ) && attempts < retries =>
+                {
+                    attempts += 1;
+                    let _ = self.dp_clear_sticky_errors().await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Write a DP/AP register with WAIT retry and sticky-error recovery.
+    pub async fn write_debug_reg_robust(
+        &self,
+        addr: u16,
+        value: u32,
+        retries: usize,
+    ) -> std::result::Result<(), StLinkError> {
+        let mut attempts = 0usize;
+        loop {
+            match self.write_debug_reg(addr, value).await {
+                Ok(()) => return Ok(()),
+                Err(StLinkError::Status { status, .. })
+                    if matches!(status, STATUS_AP_WAIT | STATUS_DP_WAIT) && attempts < retries =>
+                {
+                    attempts += 1;
+                }
+                Err(StLinkError::Status { status, .. })
+                    if matches!(
+                        status,
+                        STATUS_AP_FAULT | STATUS_AP_ERROR | STATUS_DP_FAULT | STATUS_DP_ERROR
+                    ) && attempts < retries =>
+                {
+                    attempts += 1;
+                    let _ = self.dp_clear_sticky_errors().await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Read a DP register.
@@ -1254,6 +1325,65 @@ impl<B: Backend> StLink<B> {
         self.configure_mem_ap(cfg, AccessSize::Word).await?;
         self.mem_ap_write(cfg.ap, MemApReg::Tar, addr).await?;
         self.mem_ap_write(cfg.ap, MemApReg::Drw, value).await?;
+        Ok(())
+    }
+
+    /// Read a contiguous 32-bit block via MEM-AP with 1KB auto-increment boundary handling.
+    pub async fn mem_ap_read_block_u32(
+        &self,
+        mut cfg: MemAccessConfig,
+        mut addr: u32,
+        out: &mut [u32],
+    ) -> std::result::Result<(), SwdError> {
+        if addr % 4 != 0 {
+            return Err(SwdError::InvalidArg(
+                "mem_ap_read_block_u32 requires 4-byte alignment",
+            ));
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        cfg.auto_increment = true;
+        self.configure_mem_ap(cfg, AccessSize::Word).await?;
+        self.mem_ap_write(cfg.ap, MemApReg::Tar, addr).await?;
+        for (i, slot) in out.iter_mut().enumerate() {
+            if i > 0 && (addr & 0x3FF) == 0 {
+                // Reprogram TAR after 1KB boundary wrap.
+                self.mem_ap_write(cfg.ap, MemApReg::Tar, addr).await?;
+            }
+            let v = self.mem_ap_read(cfg.ap, MemApReg::Drw).await?;
+            *slot = v;
+            addr = addr.wrapping_add(4);
+        }
+        let _ = self.dp_read(DpReg::RdBuff).await;
+        Ok(())
+    }
+
+    /// Write a contiguous 32-bit block via MEM-AP with 1KB auto-increment boundary handling.
+    pub async fn mem_ap_write_block_u32(
+        &self,
+        mut cfg: MemAccessConfig,
+        mut addr: u32,
+        data: &[u32],
+    ) -> std::result::Result<(), SwdError> {
+        if addr % 4 != 0 {
+            return Err(SwdError::InvalidArg(
+                "mem_ap_write_block_u32 requires 4-byte alignment",
+            ));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        cfg.auto_increment = true;
+        self.configure_mem_ap(cfg, AccessSize::Word).await?;
+        self.mem_ap_write(cfg.ap, MemApReg::Tar, addr).await?;
+        for (i, word) in data.iter().copied().enumerate() {
+            if i > 0 && (addr & 0x3FF) == 0 {
+                self.mem_ap_write(cfg.ap, MemApReg::Tar, addr).await?;
+            }
+            self.mem_ap_write(cfg.ap, MemApReg::Drw, word).await?;
+            addr = addr.wrapping_add(4);
+        }
         Ok(())
     }
 
