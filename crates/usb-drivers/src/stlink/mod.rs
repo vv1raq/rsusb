@@ -304,7 +304,7 @@ impl StLinkVersion {
         let pid = u16::from_le_bytes([buf[4], buf[5]]);
         let (jtag, swim, msd) = match pid {
             PID_STLINK_V2_1 | PID_STLINK_V2_1_NO_MSD => {
-                if (x <= 22 && y == 7) || (x >= 25 && y >= 7 && y <= 12) {
+                if (x <= 22 && y == 7) || (x >= 25 && (7..=12).contains(&y)) {
                     // MxSy: STM8 V2-1, SWIM only.
                     (0, y, x)
                 } else {
