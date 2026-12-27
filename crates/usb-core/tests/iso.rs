@@ -1,4 +1,4 @@
-﻿#![cfg(feature = "test-util")]
+#![cfg(feature = "test-util")]
 
 use core::time::Duration;
 use usb_core::mock::{self, MockBackend};
@@ -41,9 +41,18 @@ async fn iso_in_buffer_layout() {
 #[tokio::test]
 async fn iso_in_stream_ring_resubmits_and_reports_missed() {
     let host = sample_host();
-    let dev = host.open(&DeviceFilter::vid_pid(0x1234, 0x5678)).await.unwrap();
+    let dev = host
+        .open(&DeviceFilter::vid_pid(0x1234, 0x5678))
+        .await
+        .unwrap();
     let active = dev.into_active().await.unwrap();
-    let iface = active.claim_interface(0).await.unwrap().activate().await.unwrap();
+    let iface = active
+        .claim_interface(0)
+        .await
+        .unwrap()
+        .activate()
+        .await
+        .unwrap();
     let ep = iface.iso_in(0x81, 2).unwrap();
     let pipe = ep.mock_pipe();
 
@@ -78,9 +87,18 @@ async fn iso_in_stream_ring_resubmits_and_reports_missed() {
 #[tokio::test]
 async fn iso_in_stream_fail_on_missed_policy() {
     let host = sample_host();
-    let dev = host.open(&DeviceFilter::vid_pid(0x1234, 0x5678)).await.unwrap();
+    let dev = host
+        .open(&DeviceFilter::vid_pid(0x1234, 0x5678))
+        .await
+        .unwrap();
     let active = dev.into_active().await.unwrap();
-    let iface = active.claim_interface(0).await.unwrap().activate().await.unwrap();
+    let iface = active
+        .claim_interface(0)
+        .await
+        .unwrap()
+        .activate()
+        .await
+        .unwrap();
     let ep = iface.iso_in(0x81, 1).unwrap();
     let pipe = ep.mock_pipe();
     pipe.push_frame(vec![(IsoPacketStatus::Missed, vec![])]);

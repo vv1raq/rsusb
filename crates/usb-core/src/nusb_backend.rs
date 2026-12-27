@@ -1,10 +1,9 @@
-﻿//! `nusb` backend (pure Rust, async).
+//! `nusb` backend (pure Rust, async).
 
 use crate::backend::{
     Backend, BulkInPipe, BulkOutPipe, DeviceHandle, HotplugWatch, InterfaceHandle, InterruptInPipe,
     InterruptOutPipe, IsoInPipe, IsoOutPipe, TransferCancel,
 };
-use crate::iso::{IsoInBuffer, IsoOutBuffer};
 use crate::control::ControlSetup;
 use crate::descriptors::{
     ConfigDescriptor, DeviceDescriptor, Dir, EndpointDescriptor, InterfaceDescriptor, TransferKind,
@@ -12,6 +11,7 @@ use crate::descriptors::{
 use crate::device::{DeviceId, DeviceInfo, Speed};
 use crate::error::{Result, UsbError};
 use crate::hotplug::{DeviceFilter, HotplugEvent};
+use crate::iso::{IsoInBuffer, IsoOutBuffer};
 use core::time::Duration;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -1015,7 +1015,12 @@ impl IsoInPipe for NusbIsoIn {
         buf: IsoInBuffer,
         _timeout: core::time::Duration,
     ) -> (IsoInBuffer, crate::error::Result<()>) {
-        (buf, Err(UsbError::Unsupported("nusb backend does not support isochronous endpoints (nusb 0.2.x)")))
+        (
+            buf,
+            Err(UsbError::Unsupported(
+                "nusb backend does not support isochronous endpoints (nusb 0.2.x)",
+            )),
+        )
     }
     fn cancel_all(&self) {}
 }
@@ -1031,7 +1036,12 @@ impl IsoOutPipe for NusbIsoOut {
         buf: IsoOutBuffer,
         _timeout: core::time::Duration,
     ) -> (IsoOutBuffer, crate::error::Result<()>) {
-        (buf, Err(UsbError::Unsupported("nusb backend does not support isochronous endpoints (nusb 0.2.x)")))
+        (
+            buf,
+            Err(UsbError::Unsupported(
+                "nusb backend does not support isochronous endpoints (nusb 0.2.x)",
+            )),
+        )
     }
     fn cancel_all(&self) {}
 }

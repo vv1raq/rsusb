@@ -10,7 +10,6 @@ use crate::backend::{
     Backend, BulkInPipe, BulkOutPipe, DeviceHandle, HotplugWatch, InterfaceHandle, InterruptInPipe,
     InterruptOutPipe, IsoInPipe, IsoOutPipe, TransferCancel,
 };
-use crate::iso::{IsoInBuffer, IsoOutBuffer};
 use crate::control::ControlSetup;
 use crate::descriptors::{
     ConfigDescriptor, DeviceDescriptor, Dir, EndpointDescriptor, InterfaceDescriptor, TransferKind,
@@ -18,6 +17,7 @@ use crate::descriptors::{
 use crate::device::{DeviceId, DeviceInfo, Speed};
 use crate::error::{Result, UsbError};
 use crate::hotplug::{DeviceFilter, HotplugEvent};
+use crate::iso::{IsoInBuffer, IsoOutBuffer};
 use core::time::Duration;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -145,9 +145,8 @@ fn build_descriptors(
         .device_descriptor()
         .map_err(|e| UsbError::Backend(format!("device descriptor: {e}")))?;
     let dv = dd.device_version();
-    let bcd_device = ((u16::from(dv.major())) << 8)
-        | ((u16::from(dv.minor())) << 4)
-        | u16::from(dv.sub_minor());
+    let bcd_device =
+        ((u16::from(dv.major())) << 8) | ((u16::from(dv.minor())) << 4) | u16::from(dv.sub_minor());
     let device_descriptor = DeviceDescriptor {
         id_vendor: dd.vendor_id(),
         id_product: dd.product_id(),
@@ -246,15 +245,12 @@ fn find_rusb_device(id: &DeviceId) -> Result<rusb::Device<rusb::GlobalContext>> 
     // Prefer exact bus/address + full id match.
     for dev in list.iter() {
         if dev.bus_number() == id.bus && dev.address() == id.address {
-            let serial = dev
-                .open()
-                .ok()
-                .and_then(|h| {
-                    dev.device_descriptor()
-                        .ok()
-                        .and_then(|d| d.serial_number_string_index())
-                        .and_then(|i| read_ascii_string(&h, i))
-                });
+            let serial = dev.open().ok().and_then(|h| {
+                dev.device_descriptor()
+                    .ok()
+                    .and_then(|d| d.serial_number_string_index())
+                    .and_then(|i| read_ascii_string(&h, i))
+            });
             let cand = make_device_id(&dev, serial.as_deref());
             if &cand == id || cand.backend_key == id.backend_key {
                 return Ok(dev);
@@ -348,7 +344,9 @@ extern "system" fn transfer_cb(transfer: *mut rusb::ffi::libusb_transfer) {
         }
         let mut state = Box::from_raw(state_ptr);
         state.done.store(true, Ordering::Release);
-        state.ptr_slot.store(std::ptr::null_mut(), Ordering::Release);
+        state
+            .ptr_slot
+            .store(std::ptr::null_mut(), Ordering::Release);
 
         let status = (*transfer).status;
         let actual = (*transfer).actual_length as usize;
@@ -356,19 +354,13 @@ extern "system" fn transfer_cb(transfer: *mut rusb::ffi::libusb_transfer) {
         let timeout = state.timeout;
 
         let res = match status {
-            s if s == rusb::ffi::LIBUSB_TRANSFER_COMPLETED => {
-                Ok(actual.min(state.buf.len()))
-            }
+            s if s == rusb::ffi::LIBUSB_TRANSFER_COMPLETED => Ok(actual.min(state.buf.len())),
             s if s == rusb::ffi::LIBUSB_TRANSFER_CANCELLED => Err(UsbError::Cancelled),
             s if s == rusb::ffi::LIBUSB_TRANSFER_ERROR => {
                 Err(UsbError::Backend("libusb transfer error".into()))
             }
-            s if s == rusb::ffi::LIBUSB_TRANSFER_TIMED_OUT => {
-                Err(UsbError::Timeout(timeout))
-            }
-            s if s == rusb::ffi::LIBUSB_TRANSFER_STALL => {
-                Err(UsbError::Stall { endpoint })
-            }
+            s if s == rusb::ffi::LIBUSB_TRANSFER_TIMED_OUT => Err(UsbError::Timeout(timeout)),
+            s if s == rusb::ffi::LIBUSB_TRANSFER_STALL => Err(UsbError::Stall { endpoint }),
             s if s == rusb::ffi::LIBUSB_TRANSFER_NO_DEVICE => Err(UsbError::Disconnected),
             s if s == rusb::ffi::LIBUSB_TRANSFER_OVERFLOW => {
                 Err(UsbError::Protocol("transfer overflow".into()))
@@ -475,7 +467,8 @@ fn submit_async_transfer(
                     let mut st = Box::from_raw(state_ptr as *mut TransferState);
                     let buf = std::mem::take(&mut st.buf);
                     if let Some(tx) = st.sender.take() {
-                        let _ = tx.send((buf, Err(UsbError::Backend("device mutex poisoned".into()))));
+                        let _ =
+                            tx.send((buf, Err(UsbError::Backend("device mutex poisoned".into()))));
                     }
                     rusb::ffi::libusb_free_transfer(transfer);
                 }
@@ -566,7 +559,8 @@ impl Backend for RusbBackend {
 
     async fn enumerate(&self) -> Result<Vec<DeviceInfo>> {
         tokio::task::spawn_blocking(|| {
-            let list = rusb::devices().map_err(|e| UsbError::Backend(format!("list devices: {e}")))?;
+            let list =
+                rusb::devices().map_err(|e| UsbError::Backend(format!("list devices: {e}")))?;
             let mut out = Vec::new();
             for dev in list.iter() {
                 match build_device_info(&dev) {
@@ -708,15 +702,16 @@ impl DeviceHandle for RusbDeviceHandle {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
             inner.with_handle(|h| {
-                h.set_active_configuration(configuration).map_err(|e| match e {
-                    rusb::Error::NotFound => UsbError::NoConfiguration(configuration),
-                    rusb::Error::Busy => UsbError::Busy(0),
-                    rusb::Error::NoDevice => {
-                        inner.disconnected.store(true, Ordering::Release);
-                        UsbError::Disconnected
-                    }
-                    other => map_rusb_err(other),
-                })
+                h.set_active_configuration(configuration)
+                    .map_err(|e| match e {
+                        rusb::Error::NotFound => UsbError::NoConfiguration(configuration),
+                        rusb::Error::Busy => UsbError::Busy(0),
+                        rusb::Error::NoDevice => {
+                            inner.disconnected.store(true, Ordering::Release);
+                            UsbError::Disconnected
+                        }
+                        other => map_rusb_err(other),
+                    })
             })
         })
         .await
@@ -884,14 +879,22 @@ impl InterfaceHandle for RusbInterfaceHandle {
     fn bulk_in(&self, address: u8, _max_packet: u16) -> Result<Self::BulkIn> {
         self.check_connected()?;
         Ok(RusbBulkInPipe {
-            inner: Arc::new(PipeInner::new(self.inner.dev.clone(), address, TransferKind::Bulk)),
+            inner: Arc::new(PipeInner::new(
+                self.inner.dev.clone(),
+                address,
+                TransferKind::Bulk,
+            )),
         })
     }
 
     fn bulk_out(&self, address: u8, _max_packet: u16) -> Result<Self::BulkOut> {
         self.check_connected()?;
         Ok(RusbBulkOutPipe {
-            inner: Arc::new(PipeInner::new(self.inner.dev.clone(), address, TransferKind::Bulk)),
+            inner: Arc::new(PipeInner::new(
+                self.inner.dev.clone(),
+                address,
+                TransferKind::Bulk,
+            )),
         })
     }
 
@@ -1078,7 +1081,9 @@ impl std::future::Future for CancelOnDropFuture {
                 // Sender dropped unexpectedly; treat as backend error.
                 std::task::Poll::Ready((
                     Vec::new(),
-                    Err(UsbError::Backend("transfer completion channel closed".into())),
+                    Err(UsbError::Backend(
+                        "transfer completion channel closed".into(),
+                    )),
                 ))
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
@@ -1094,11 +1099,7 @@ impl Drop for CancelOnDropFuture {
     }
 }
 
-fn submit_pipe(
-    inner: &Arc<PipeInner>,
-    buf: Vec<u8>,
-    timeout: Duration,
-) -> CancelOnDropFuture {
+fn submit_pipe(inner: &Arc<PipeInner>, buf: Vec<u8>, timeout: Duration) -> CancelOnDropFuture {
     if inner.dev.disconnected.load(Ordering::Acquire) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let token = RusbCancelToken {
@@ -1108,7 +1109,8 @@ fn submit_pipe(
         let _ = tx.send((buf, Err(UsbError::Disconnected)));
         return CancelOnDropFuture::new(rx, token);
     }
-    let (rx, token) = submit_async_transfer(&inner.dev, inner.address, inner.transfer_type, buf, timeout);
+    let (rx, token) =
+        submit_async_transfer(&inner.dev, inner.address, inner.transfer_type, buf, timeout);
     inner.register(token.clone());
     CancelOnDropFuture::new(rx, token)
 }
@@ -1141,7 +1143,11 @@ macro_rules! impl_pipe {
 impl_pipe!(RusbBulkInPipe, BulkInPipe, "RusbBulkInPipe");
 impl_pipe!(RusbBulkOutPipe, BulkOutPipe, "RusbBulkOutPipe");
 impl_pipe!(RusbInterruptInPipe, InterruptInPipe, "RusbInterruptInPipe");
-impl_pipe!(RusbInterruptOutPipe, InterruptOutPipe, "RusbInterruptOutPipe");
+impl_pipe!(
+    RusbInterruptOutPipe,
+    InterruptOutPipe,
+    "RusbInterruptOutPipe"
+);
 /* -------------------------------------------------------------------------- */
 /* Hotplug                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -1178,8 +1184,10 @@ impl HotplugWatch for RusbHotplugWatch {
                 // But we can't move &mut self into spawn_blocking. So do the blocking part manually.
                 // Instead, collect current snapshot in spawn_blocking and diff here.
                 move || {
-                    let list = rusb::devices().map_err(|e| UsbError::Backend(format!("list devices: {e}")))?;
-                    let mut current: std::collections::HashMap<DeviceId, DeviceInfo> = std::collections::HashMap::new();
+                    let list = rusb::devices()
+                        .map_err(|e| UsbError::Backend(format!("list devices: {e}")))?;
+                    let mut current: std::collections::HashMap<DeviceId, DeviceInfo> =
+                        std::collections::HashMap::new();
                     for dev in list.iter() {
                         if let Ok(info) = build_device_info(&dev) {
                             current.insert(info.id.clone(), info);
@@ -1237,7 +1245,12 @@ impl IsoInPipe for RusbIsoIn {
         buf: IsoInBuffer,
         _timeout: core::time::Duration,
     ) -> (IsoInBuffer, crate::error::Result<()>) {
-        (buf, Err(UsbError::Unsupported("rusb backend does not support isochronous endpoints yet")))
+        (
+            buf,
+            Err(UsbError::Unsupported(
+                "rusb backend does not support isochronous endpoints yet",
+            )),
+        )
     }
     fn cancel_all(&self) {}
 }
@@ -1252,7 +1265,12 @@ impl IsoOutPipe for RusbIsoOut {
         buf: IsoOutBuffer,
         _timeout: core::time::Duration,
     ) -> (IsoOutBuffer, crate::error::Result<()>) {
-        (buf, Err(UsbError::Unsupported("rusb backend does not support isochronous endpoints yet")))
+        (
+            buf,
+            Err(UsbError::Unsupported(
+                "rusb backend does not support isochronous endpoints yet",
+            )),
+        )
     }
     fn cancel_all(&self) {}
 }

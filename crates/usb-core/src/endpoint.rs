@@ -518,30 +518,24 @@ impl<B: Backend> Endpoint<B, Isochronous, Out> {
 impl<B: Backend, T: TransferType, D: Direction> Endpoint<B, T, D> {
     pub(crate) fn open_any(iface: &Arc<Iface<B>>, desc: EndpointDescriptor) -> Result<Self> {
         match (T::KIND, D::DIR) {
-            (TransferKind::Bulk, Dir::In) => Ok(unsafe_transmute_endpoint(Endpoint::<
-                B,
-                Bulk,
-                In,
-            >::open_typed(
-                iface, desc
-            )?)),
-            (TransferKind::Bulk, Dir::Out) => Ok(unsafe_transmute_endpoint(Endpoint::<
-                B,
-                Bulk,
-                Out,
-            >::open_typed(
-                iface, desc
-            )?)),
-            (TransferKind::Interrupt, Dir::In) => Ok(unsafe_transmute_endpoint(Endpoint::<
-                B,
-                Interrupt,
-                In,
-            >::open_typed(
-                iface, desc
-            )?)),
-            (TransferKind::Interrupt, Dir::Out) => Ok(unsafe_transmute_endpoint(
-                Endpoint::<B, Interrupt, Out>::open_typed(iface, desc)?,
+            (TransferKind::Bulk, Dir::In) => Ok(unsafe_transmute_endpoint(
+                Endpoint::<B, Bulk, In>::open_typed(iface, desc)?,
             )),
+            (TransferKind::Bulk, Dir::Out) => {
+                Ok(unsafe_transmute_endpoint(
+                    Endpoint::<B, Bulk, Out>::open_typed(iface, desc)?,
+                ))
+            }
+            (TransferKind::Interrupt, Dir::In) => {
+                Ok(unsafe_transmute_endpoint(
+                    Endpoint::<B, Interrupt, In>::open_typed(iface, desc)?,
+                ))
+            }
+            (TransferKind::Interrupt, Dir::Out) => {
+                Ok(unsafe_transmute_endpoint(
+                    Endpoint::<B, Interrupt, Out>::open_typed(iface, desc)?,
+                ))
+            }
             (TransferKind::Isochronous, _) => Err(UsbError::Buffer(
                 "isochronous endpoints require packets_per_urb; use Interface::iso_in/iso_out",
             )),

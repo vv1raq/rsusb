@@ -2,7 +2,6 @@ use crate::backend::{
     Backend, BulkInPipe, BulkOutPipe, DeviceHandle, HotplugWatch as HotplugWatchTrait,
     InterfaceHandle, InterruptInPipe, InterruptOutPipe, IsoInPipe, IsoOutPipe, NoopCancel,
 };
-use crate::iso::{IsoInBuffer, IsoOutBuffer, IsoPacketStatus};
 use crate::control::ControlSetup;
 use crate::descriptors::{
     ConfigDescriptor, DeviceDescriptor, Dir, EndpointDescriptor, InterfaceDescriptor, TransferKind,
@@ -10,6 +9,7 @@ use crate::descriptors::{
 use crate::device::{DeviceId, DeviceInfo, Speed};
 use crate::error::{Result, UsbError};
 use crate::hotplug::{DeviceFilter, HotplugEvent};
+use crate::iso::{IsoInBuffer, IsoOutBuffer, IsoPacketStatus};
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -320,11 +320,21 @@ impl InterfaceHandle for MockInterfaceHandle {
         ensure_ep(&self.desc, address, TransferKind::Interrupt, Dir::Out)?;
         Ok(MockInterruptOutPipe::new(address))
     }
-    fn iso_in(&self, address: u8, _max_packet: u16, _packets_per_urb: usize) -> Result<Self::IsoIn> {
+    fn iso_in(
+        &self,
+        address: u8,
+        _max_packet: u16,
+        _packets_per_urb: usize,
+    ) -> Result<Self::IsoIn> {
         ensure_ep(&self.desc, address, TransferKind::Isochronous, Dir::In)?;
         Ok(MockIsoInPipe::new(address))
     }
-    fn iso_out(&self, address: u8, _max_packet: u16, _packets_per_urb: usize) -> Result<Self::IsoOut> {
+    fn iso_out(
+        &self,
+        address: u8,
+        _max_packet: u16,
+        _packets_per_urb: usize,
+    ) -> Result<Self::IsoOut> {
         ensure_ep(&self.desc, address, TransferKind::Isochronous, Dir::Out)?;
         Ok(MockIsoOutPipe::new(address))
     }
@@ -631,11 +641,7 @@ impl MockIsoInPipe {
 
 impl IsoInPipe for MockIsoInPipe {
     type Cancel = NoopCancel;
-    async fn submit(
-        &self,
-        mut buf: IsoInBuffer,
-        _timeout: Duration,
-    ) -> (IsoInBuffer, Result<()>) {
+    async fn submit(&self, mut buf: IsoInBuffer, _timeout: Duration) -> (IsoInBuffer, Result<()>) {
         loop {
             let notify = {
                 let mut st = self.state.lock().expect("mock mutex poisoned");

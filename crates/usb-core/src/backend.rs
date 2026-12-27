@@ -1,4 +1,4 @@
-﻿use crate::control::ControlSetup;
+use crate::control::ControlSetup;
 use crate::descriptors::{DeviceDescriptor, Dir, TransferKind};
 use crate::device::{DeviceId, DeviceInfo};
 use crate::error::Result;
@@ -95,19 +95,10 @@ pub trait InterfaceHandle: Send + Sync + 'static {
     /// Open an interrupt OUT pipe.
     fn interrupt_out(&self, address: u8, max_packet: u16) -> Result<Self::InterruptOut>;
     /// Open an isochronous IN pipe.
-    fn iso_in(
-        &self,
-        address: u8,
-        max_packet: u16,
-        packets_per_urb: usize,
-    ) -> Result<Self::IsoIn>;
+    fn iso_in(&self, address: u8, max_packet: u16, packets_per_urb: usize) -> Result<Self::IsoIn>;
     /// Open an isochronous OUT pipe.
-    fn iso_out(
-        &self,
-        address: u8,
-        max_packet: u16,
-        packets_per_urb: usize,
-    ) -> Result<Self::IsoOut>;
+    fn iso_out(&self, address: u8, max_packet: u16, packets_per_urb: usize)
+    -> Result<Self::IsoOut>;
 
     /// Clear halt/stall condition.
     fn clear_halt(&self, address: u8) -> impl Future<Output = Result<()>> + Send;

@@ -124,11 +124,7 @@ impl<B: Backend, const N: u8> Interface<B, state::Claimed, N> {
     ///
     /// `packets_per_urb` controls how many ISO packets are submitted per backend
     /// transfer and must match buffers used with the endpoint/stream.
-    pub fn iso_in(
-        &self,
-        addr: u8,
-        packets_per_urb: usize,
-    ) -> Result<Endpoint<B, Isochronous, In>> {
+    pub fn iso_in(&self, addr: u8, packets_per_urb: usize) -> Result<Endpoint<B, Isochronous, In>> {
         let ep = self.find_endpoint(addr, TransferKind::Isochronous, Dir::In)?;
         Endpoint::<B, Isochronous, In>::open(&self.handle, ep, packets_per_urb)
     }

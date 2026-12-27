@@ -54,10 +54,10 @@ pub use endpoint::{
     Bulk, Endpoint, EndpointAddr, In, Interrupt, IsoInCompletion, IsoInStream, IsoInStreamConfig,
     IsoOutCompletion, IsoOutStreamConfig, Isochronous, Out,
 };
-pub use iso::{IsoInBuffer, IsoMissedPolicy, IsoOutBuffer, IsoPacket, IsoPacketStatus};
 pub use error::{Result, UsbError};
 pub use hotplug::{DeviceFilter, HotplugEvent};
 pub use interface::Interface;
+pub use iso::{IsoInBuffer, IsoMissedPolicy, IsoOutBuffer, IsoPacket, IsoPacketStatus};
 
 /// Host entry point parameterized by a backend.
 ///
