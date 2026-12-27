@@ -1,6 +1,26 @@
 # rsusb
 
+[![Crates.io](https://img.shields.io/crates/v/rsusb-core.svg)](https://crates.io/crates/rsusb-core)
+[![Docs.rs](https://docs.rs/rsusb-core/badge.svg)](https://docs.rs/rsusb-core)
+[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE-MIT)
+
 Cross-platform async user-space USB stack in Rust.
+
+## Installation
+
+### CLI & TUI tool (`usb-cli`)
+
+```sh
+cargo install rsusb-cli
+```
+
+### Library (`Cargo.toml`)
+
+```toml
+[dependencies]
+usb-core = { package = "rsusb-core", version = "0.1", features = ["backend-nusb"] }
+usb-drivers = { package = "rsusb-drivers", version = "0.1" }
+```
 
 `libusb` gives you a C API with manual memory/lifetime rules and no transfer-direction safety. `rsusb` provides a safe, typestate-driven async API over a pure-Rust backend (`nusb`) with an optional `rusb`/libusb compatibility backend.
 
