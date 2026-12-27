@@ -1,13 +1,14 @@
-//! ST-Link V2/V2-1/V3 probe driver (USB transport + core debug commands).
+//! ST-Link V2/V2-1/V3 probe driver (USB transport + debug primitives).
 //!
 //! This module provides a production-ready USB transport for common ST-Link
-//! probes and implements the core command set used for SWD/JTAG debug access:
-//! version/mode/voltage queries, mode enter/exit, DP/AP register access, and
-//! 32-bit memory access.
+//! probes and implements core SWD/JTAG debug commands: version/mode/voltage
+//! queries, mode enter/exit, DP/AP register access, bulk memory access, SWO
+//! trace reads, and basic ITM packet decoding helpers.
 //!
-//! It is intentionally lower-level than a full debug-probe stack (no SWD
-//! bitbanging, no flash algorithms, no DP bank caching). Higher layers can build
-//! on top of [`StLink`].
+//! It is a transport/debug-primitives layer (not a full probe-rs/OpenOCD
+//! replacement): target-specific flash algorithms and full JTAG scan/chain
+//! orchestration are intentionally out of scope. Higher layers can build on
+//! top of [`StLink`].
 //!
 //! ## Supported devices (USB PID)
 //! - ST-Link/V2 (`0x3748`)
@@ -1023,6 +1024,55 @@ impl<B: Backend> StLink<B> {
         Ok(u16::from_le_bytes([buf[0], buf[1]]))
     }
 
+    /// Read JTAG IDCODEs (APIv2 command, best-effort).
+    ///
+    /// Returns raw IDCODE words reported by the probe. Firmware/layout support varies.
+    pub async fn jtag_read_idcodes(&self) -> std::result::Result<Vec<u32>, StLinkError> {
+        let mut cmd = [0u8; 16];
+        cmd[0] = CMD_DEBUG_COMMAND;
+        cmd[1] = DEBUG_APIV2_READ_IDCODES;
+        cmd[2] = 0x00;
+        self.write_cmd(&cmd).await?;
+        let mut buf = [0u8; 64];
+        let n = self.ep_in.read(&mut buf, self.timeout).await?;
+        if n < 2 {
+            return Err(StLinkError::Protocol("short JTAG IDCODES response"));
+        }
+        let status = u16::from_le_bytes([buf[0], buf[1]]);
+        status_result(status)?;
+        if n < 6 {
+            return Ok(Vec::new());
+        }
+        let count = buf[2] as usize;
+        let mut out = Vec::new();
+        let mut off = 4usize;
+        for _ in 0..count {
+            if off + 4 > n {
+                break;
+            }
+            out.push(u32::from_le_bytes([
+                buf[off],
+                buf[off + 1],
+                buf[off + 2],
+                buf[off + 3],
+            ]));
+            off += 4;
+        }
+        Ok(out)
+    }
+
+    /// Set SWD clock frequency in Hz (APIv2, best-effort).
+    pub async fn swd_set_frequency_hz(&self, hz: u32) -> std::result::Result<(), StLinkError> {
+        let mut cmd = [0u8; 16];
+        cmd[0] = CMD_DEBUG_COMMAND;
+        cmd[1] = DEBUG_APIV2_SWD_SET_FREQ;
+        cmd[2] = 0;
+        cmd[3] = 0;
+        cmd[4..8].copy_from_slice(&hz.to_le_bytes());
+        self.write_cmd(&cmd).await?;
+        self.read_status().await
+    }
+
     async fn write_cmd(&self, cmd: &[u8; 16]) -> std::result::Result<(), StLinkError> {
         self.ep_out.write_all(cmd, self.timeout).await?;
         Ok(())
@@ -1038,9 +1088,20 @@ impl<B: Backend> StLink<B> {
         status_result(status)
     }
 
+
     // -----------------------------
     // SWD / DP / AP session manager
     // -----------------------------
+
+    /// Read DP IDCODE (DPIDR).
+    pub async fn dp_read_idcode(&self) -> std::result::Result<u32, StLinkError> {
+        self.dp_read(DpReg::DpIdrAbort).await
+    }
+
+    /// Read AP identification register (IDR, bank 0xF).
+    pub async fn ap_read_idr(&self, ap: u8) -> std::result::Result<u32, StLinkError> {
+        self.mem_ap_read(ap, MemApReg::Idr).await
+    }
 
     /// Read a DP register.
     pub async fn dp_read(&self, reg: DpReg) -> std::result::Result<u32, StLinkError> {
