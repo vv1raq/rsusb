@@ -36,37 +36,37 @@ jobs:
         run: brew install pkg-config libusb
 
       - name: Clippy (workspace, test-util)
-        run: cargo clippy --workspace --all-targets --features usb-core/test-util -- -D warnings
+        run: cargo clippy --workspace --all-targets --features rsusb-core/test-util -- -D warnings
       - name: Test (workspace, test-util)
-        run: cargo test --workspace --features usb-core/test-util
+        run: cargo test --workspace --features rsusb-core/test-util
 
       - name: Clippy (usb-core, no-default-features + test-util)
-        run: cargo clippy -p usb-core --all-targets --no-default-features --features test-util -- -D warnings
+        run: cargo clippy -p rsusb-core --all-targets --no-default-features --features test-util -- -D warnings
       - name: Test (usb-core, no-default-features + test-util)
-        run: cargo test -p usb-core --no-default-features --features test-util
+        run: cargo test -p rsusb-core --no-default-features --features test-util
 
       - name: Clippy (workspace, nusb + test-util)
-        run: cargo clippy --workspace --all-targets --features usb-core/backend-nusb,usb-core/test-util -- -D warnings
+        run: cargo clippy --workspace --all-targets --features rsusb-core/backend-nusb,rsusb-core/test-util -- -D warnings
       - name: Test (workspace, nusb + test-util)
-        run: cargo test --workspace --features usb-core/backend-nusb,usb-core/test-util
+        run: cargo test --workspace --features rsusb-core/backend-nusb,rsusb-core/test-util
 
       - name: Clippy (usb-core, rusb + test-util)
         if: runner.os != 'Windows'
-        run: cargo clippy -p usb-core --all-targets --no-default-features --features backend-rusb,rt-tokio,test-util -- -D warnings
+        run: cargo clippy -p rsusb-core --all-targets --no-default-features --features backend-rusb,rt-tokio,test-util -- -D warnings
       - name: Test (usb-core, rusb + test-util)
         if: runner.os != 'Windows'
-        run: cargo test -p usb-core --no-default-features --features backend-rusb,rt-tokio,test-util
+        run: cargo test -p rsusb-core --no-default-features --features backend-rusb,rt-tokio,test-util
 
       - name: Doc (test-util)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps --features usb-core/test-util
+        run: cargo doc --workspace --no-deps --features rsusb-core/test-util
       - name: Doc (nusb + test-util)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps --features usb-core/backend-nusb,usb-core/test-util
+        run: cargo doc --workspace --no-deps --features rsusb-core/backend-nusb,rsusb-core/test-util
       - name: Doc (rusb + test-util)
         if: runner.os != 'Windows'
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc -p usb-core --no-deps --no-default-features --features backend-rusb,rt-tokio,test-util
+        run: cargo doc -p rsusb-core --no-deps --no-default-features --features backend-rusb,rt-tokio,test-util
