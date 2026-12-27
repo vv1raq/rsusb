@@ -145,6 +145,19 @@ impl Backend for MockBackend {
     type Device = MockDeviceHandle;
     type Hotplug = MockHotplugWatch;
 
+    fn capabilities(&self) -> crate::backend::BackendCapabilities {
+        crate::backend::BackendCapabilities {
+            enumerate: true,
+            hotplug: true,
+            control: true,
+            bulk: true,
+            interrupt: true,
+            isochronous: true,
+            reset_device: true,
+            clear_halt: true,
+        }
+    }
+
     async fn enumerate(&self) -> Result<Vec<DeviceInfo>> {
         let st = self.state.lock().expect("mock mutex poisoned");
         Ok(st.devices.iter().map(|d| d.info.clone()).collect())

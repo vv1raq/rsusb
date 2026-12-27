@@ -49,6 +49,7 @@ pub mod nusb_backend;
 /// libusb/rusb backend adapter.
 pub mod rusb_backend;
 
+pub use backend::BackendCapabilities;
 pub use control::{
     ControlPipe, ControlRequest, Direction as ControlDirection, Recipient, RequestType,
 };
@@ -77,6 +78,11 @@ impl<B: backend::Backend> Host<B> {
     /// Wrap a backend instance.
     pub fn from_backend(backend: B) -> Self {
         Self { backend }
+    }
+
+    /// Backend capability flags.
+    pub fn capabilities(&self) -> backend::BackendCapabilities {
+        self.backend.capabilities()
     }
 
     /// Enumerate currently connected devices.

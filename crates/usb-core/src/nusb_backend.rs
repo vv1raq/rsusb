@@ -238,6 +238,19 @@ impl Backend for NusbBackend {
     type Device = NusbDeviceHandle;
     type Hotplug = NusbHotplugWatch;
 
+    fn capabilities(&self) -> crate::backend::BackendCapabilities {
+        crate::backend::BackendCapabilities {
+            enumerate: true,
+            hotplug: true,
+            control: true,
+            bulk: true,
+            interrupt: true,
+            isochronous: false, // nusb 0.2.x has no ISO queue API
+            reset_device: true,
+            clear_halt: true,
+        }
+    }
+
     async fn enumerate(&self) -> Result<Vec<DeviceInfo>> {
         let list = nusb::list_devices().await.map_err(map_nusb_error)?;
         Ok(list.map(|d| map_device_info(&d)).collect())

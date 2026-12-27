@@ -566,6 +566,19 @@ impl Backend for RusbBackend {
     type Device = RusbDeviceHandle;
     type Hotplug = RusbHotplugWatch;
 
+    fn capabilities(&self) -> crate::backend::BackendCapabilities {
+        crate::backend::BackendCapabilities {
+            enumerate: true,
+            hotplug: false, // legacy backend watch is polling/minimal; not parity-grade hotplug
+            control: true,
+            bulk: true,
+            interrupt: true,
+            isochronous: false, // not implemented yet
+            reset_device: true,
+            clear_halt: true,
+        }
+    }
+
     async fn enumerate(&self) -> Result<Vec<DeviceInfo>> {
         tokio::task::spawn_blocking(|| {
             let list =

@@ -7,6 +7,27 @@ use crate::iso::{IsoInBuffer, IsoOutBuffer};
 use core::future::Future;
 use core::time::Duration;
 
+/// Static capability flags reported by a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BackendCapabilities {
+    /// Backend can enumerate/open devices.
+    pub enumerate: bool,
+    /// Backend supports hotplug watch.
+    pub hotplug: bool,
+    /// Backend supports control transfers.
+    pub control: bool,
+    /// Backend supports bulk transfers.
+    pub bulk: bool,
+    /// Backend supports interrupt transfers.
+    pub interrupt: bool,
+    /// Backend supports isochronous transfer queues.
+    pub isochronous: bool,
+    /// Backend supports device reset.
+    pub reset_device: bool,
+    /// Backend supports clear_halt.
+    pub clear_halt: bool,
+}
+
 /// A USB backend capable of enumerating/opening devices and providing hotplug.
 pub trait Backend: Send + Sync + Sized + 'static {
     /// Open device handle type.
@@ -14,6 +35,8 @@ pub trait Backend: Send + Sync + Sized + 'static {
     /// Hotplug watch type.
     type Hotplug: HotplugWatch;
 
+    /// Report backend capabilities.
+    fn capabilities(&self) -> BackendCapabilities;
     /// Enumerate connected devices.
     fn enumerate(&self) -> impl Future<Output = Result<Vec<DeviceInfo>>> + Send;
     /// Open a device by id.
