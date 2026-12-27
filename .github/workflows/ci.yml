@@ -5,6 +5,16 @@ on:
   pull_request:
 
 jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: fmt
+        run: cargo fmt --all --check
+
   check:
     strategy:
       fail-fast: false
@@ -15,15 +25,48 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: fmt
-        run: cargo fmt --all --check
-      - name: clippy
+
+      - name: Install Linux USB deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libusb-1.0-0-dev libudev-dev
+      - name: Install macOS USB deps
+        if: runner.os == 'macOS'
+        run: brew install pkg-config libusb
+
+      - name: Clippy (workspace, test-util)
         run: cargo clippy --workspace --all-targets --features usb-core/test-util -- -D warnings
-      - name: test
+      - name: Test (workspace, test-util)
         run: cargo test --workspace --features usb-core/test-util
-      - name: doc
+
+      - name: Clippy (usb-core, no-default-features + test-util)
+        run: cargo clippy -p usb-core --all-targets --no-default-features --features test-util -- -D warnings
+      - name: Test (usb-core, no-default-features + test-util)
+        run: cargo test -p usb-core --no-default-features --features test-util
+
+      - name: Clippy (workspace, nusb + test-util)
+        run: cargo clippy --workspace --all-targets --features usb-core/backend-nusb,usb-core/test-util -- -D warnings
+      - name: Test (workspace, nusb + test-util)
+        run: cargo test --workspace --features usb-core/backend-nusb,usb-core/test-util
+
+      - name: Clippy (usb-core, rusb + test-util)
+        if: runner.os != 'Windows'
+        run: cargo clippy -p usb-core --all-targets --no-default-features --features backend-rusb,rt-tokio,test-util -- -D warnings
+      - name: Test (usb-core, rusb + test-util)
+        if: runner.os != 'Windows'
+        run: cargo test -p usb-core --no-default-features --features backend-rusb,rt-tokio,test-util
+
+      - name: Doc (test-util)
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --features usb-core/test-util
+      - name: Doc (nusb + test-util)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --features usb-core/backend-nusb,usb-core/test-util
+      - name: Doc (rusb + test-util)
+        if: runner.os != 'Windows'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p usb-core --no-deps --no-default-features --features backend-rusb,rt-tokio,test-util
