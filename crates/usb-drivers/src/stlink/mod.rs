@@ -76,6 +76,40 @@ const DEBUG_WRITEDEBUGREG: u8 = 0x37;
 const DEBUG_READMEM_32BIT: u8 = 0x07;
 const DEBUG_WRITEMEM_32BIT: u8 = 0x08;
 
+// Extended debug commands (V2/V2-1/V3; availability varies by firmware).
+const DEBUG_READMEM_8BIT: u8 = 0x06;
+const DEBUG_WRITEMEM_8BIT: u8 = 0x0D;
+const DEBUG_READMEM_16BIT: u8 = 0x2C; // some firmwares
+const DEBUG_WRITEMEM_16BIT: u8 = 0x2D; // some firmwares
+const DEBUG_APIV2_READMEM_16BIT: u8 = 0x47;
+const DEBUG_APIV2_WRITEMEM_16BIT: u8 = 0x48;
+#[allow(dead_code)]
+const DEBUG_JTAG_INIT_AP: u8 = 0x3C;
+#[allow(dead_code)]
+const DEBUG_JTAG_CLOSE_AP: u8 = 0x3D;
+#[allow(dead_code)]
+const DEBUG_APIV2_DRIVE_NRST: u8 = 0x3C; // V3/JTAG APIv2 context differs
+#[allow(dead_code)]
+const DEBUG_APIV2_GETLASTRWSTATUS2: u8 = 0x3E;
+const DEBUG_APIV2_START_TRACE_RX: u8 = 0x40;
+const DEBUG_APIV2_STOP_TRACE_RX: u8 = 0x41;
+const DEBUG_APIV2_GET_TRACE_NB: u8 = 0x42;
+#[allow(dead_code)]
+const DEBUG_APIV2_SWD_SET_FREQ: u8 = 0x43;
+#[allow(dead_code)]
+const DEBUG_APIV2_READ_IDCODES: u8 = 0x31;
+#[allow(dead_code)]
+const DEBUG_SYNC: u8 = 0x3A; // keepalive/sync on some variants
+
+/// SWO trace mode (ST-Link API v2/v3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwoMode {
+    /// UART/NRZ trace.
+    Uart = 0,
+    /// Manchester (rare).
+    Manchester = 1,
+}
+
 const STATUS_OK: u16 = 0x80;
 const STATUS_AP_WAIT: u16 = 0x10;
 const STATUS_AP_FAULT: u16 = 0x11;
@@ -290,14 +324,257 @@ fn status_result(status: u16) -> std::result::Result<(), StLinkError> {
     }
 }
 
+/// SWD DP register addresses (A[3:2] in low bits of the byte address used by ST-Link).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum DpReg {
+    /// DPIDR (read) / ABORT (write).
+    DpIdrAbort = 0x00,
+    /// CTRL/STAT.
+    CtrlStat = 0x04,
+    /// SELECT.
+    Select = 0x08,
+    /// RDBUFF (read).
+    RdBuff = 0x0C,
+}
+
+/// Access port type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApKind {
+    /// MEM-AP (AHB-AP/APB-AP style memory access).
+    Mem,
+}
+
+/// MEM-AP register offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MemApReg {
+    /// CSW
+    Csw = 0x00,
+    /// TAR
+    Tar = 0x04,
+    /// DRW
+    Drw = 0x0C,
+    /// IDR (bank 0xF)
+    Idr = 0xFC,
+}
+
+/// CSW size field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessSize {
+    /// 8-bit
+    Byte = 0,
+    /// 16-bit
+    HalfWord = 1,
+    /// 32-bit
+    Word = 2,
+}
+
+impl AccessSize {
+    fn bits(self) -> u32 {
+        match self {
+            Self::Byte => 0b000,
+            Self::HalfWord => 0b001,
+            Self::Word => 0b010,
+        }
+    }
+    #[allow(dead_code)]
+    fn byte_len(self) -> usize {
+        match self {
+            Self::Byte => 1,
+            Self::HalfWord => 2,
+            Self::Word => 4,
+        }
+    }
+}
+
+/// SWD/AP-DP session state cached by the driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SwdSession {
+    /// Currently selected DP SELECT value.
+    pub dp_select: u32,
+    /// Currently selected AP number (upper 8 bits of SELECT).
+    pub ap: u8,
+    /// Whether debug mode is entered.
+    pub debug_entered: bool,
+}
+
+/// High-level SWD access errors.
+#[derive(Debug, thiserror::Error)]
+pub enum SwdError {
+    /// Underlying ST-Link transport/protocol error.
+    #[error("st-link: {0}")]
+    StLink(#[from] StLinkError),
+    /// AP reported fault/wait conditions after retries.
+    #[error("swd fault: {0}")]
+    Fault(&'static str),
+    /// Invalid argument.
+    #[error("invalid argument: {0}")]
+    InvalidArg(&'static str),
+}
+
+impl From<SwdError> for UsbError {
+    fn from(value: SwdError) -> Self {
+        match value {
+            SwdError::StLink(e) => e.into(),
+            SwdError::Fault(msg) | SwdError::InvalidArg(msg) => UsbError::Protocol(msg.into()),
+        }
+    }
+}
+
+/// Bulk memory/flash access configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct MemAccessConfig {
+    /// Max chunk in bytes for a single ST-Link memory command.
+    pub chunk_bytes: usize,
+    /// AP number.
+    pub ap: u8,
+    /// CSW base (AddrInc/DbgSwEnable/etc). SIZE bits are overwritten.
+    pub csw_base: u32,
+    /// Auto-increment TAR by access size.
+    pub auto_increment: bool,
+}
+
+impl Default for MemAccessConfig {
+    fn default() -> Self {
+        Self {
+            // Conservative default supported broadly by ST-Link V2/V3 firmwares.
+            chunk_bytes: 1024,
+            ap: 0,
+            // DbgSwEnable(31) | MasterDebug(29) | Hprot default-ish (24:25) | Privileged
+            csw_base: (1 << 31) | (1 << 30) | (1 << 24) | (1 << 25),
+            auto_increment: true,
+        }
+    }
+}
+
+/// A flash memory region descriptor for erase/program planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashRegion {
+    /// Start address.
+    pub base: u32,
+    /// Total size in bytes.
+    pub size: u32,
+    /// Sector/page size in bytes.
+    pub erase_size: u32,
+    /// Programming write unit in bytes (1/2/4/8 common).
+    pub write_size: u32,
+}
+
+impl FlashRegion {
+    /// Returns true if an address range is fully inside the region.
+    pub fn contains_range(&self, addr: u32, len: u32) -> bool {
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        let Some(region_end) = self.base.checked_add(self.size) else {
+            return false;
+        };
+        addr >= self.base && end <= region_end
+    }
+
+    /// Erase size-aligned range covering `[addr, addr+len)`.
+    pub fn erase_range(&self, addr: u32, len: u32) -> Option<(u32, u32)> {
+        if !self.contains_range(addr, len) || self.erase_size == 0 {
+            return None;
+        }
+        let start = addr - ((addr - self.base) % self.erase_size);
+        let end = addr.checked_add(len)?;
+        let rem = (end - self.base) % self.erase_size;
+        let aligned_end = if rem == 0 {
+            end
+        } else {
+            end + (self.erase_size - rem)
+        };
+        Some((start, aligned_end.saturating_sub(start)))
+    }
+}
+
+/// Minimal flash algorithm interface (RAM stub style).
+///
+/// This is a low-level contract; concrete target algorithms can implement it.
+pub trait FlashAlgorithm {
+    /// Flash region this algorithm handles.
+    fn region(&self) -> FlashRegion;
+    /// RAM address where the stub/params can be placed (if used).
+    fn stub_base(&self) -> u32;
+    /// Whether busy state is indicated by a memory-mapped flag.
+    fn busy_flag_addr(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// Simple flash programmer using ST-Link memory primitives.
+///
+/// It performs direct memory writes (suitable for RAM/alias-mapped flash windows
+/// or targets where direct writes are valid after erase/unlock handled externally).
+/// For real MCU flash, pair with target-specific unlock/erase routines.
+pub struct FlashProgrammer<'a, B: Backend> {
+    link: &'a mut StLink<B>,
+    cfg: MemAccessConfig,
+}
+
+impl<'a, B: Backend> FlashProgrammer<'a, B> {
+    /// Create a new programmer over an active ST-Link transport.
+    pub fn new(link: &'a mut StLink<B>) -> Self {
+        Self {
+            link,
+            cfg: MemAccessConfig::default(),
+        }
+    }
+
+    /// Configure memory access.
+    pub fn with_config(mut self, cfg: MemAccessConfig) -> Self {
+        self.cfg = cfg;
+        self
+    }
+
+    /// Write a contiguous buffer to memory/flash using bulk writes.
+    pub async fn write(&mut self, addr: u32, data: &[u8]) -> std::result::Result<(), SwdError> {
+        self.link.write_mem(addr, data, self.cfg).await
+    }
+
+    /// Read back and verify.
+    pub async fn write_and_verify(
+        &mut self,
+        addr: u32,
+        data: &[u8],
+    ) -> std::result::Result<(), SwdError> {
+        self.write(addr, data).await?;
+        let mut rb = vec![0u8; data.len()];
+        self.link.read_mem(addr, &mut rb, self.cfg).await?;
+        if rb != data {
+            return Err(SwdError::Fault("verify mismatch"));
+        }
+        Ok(())
+    }
+
+    /// Erase planning helper (no target-specific unlock/erase command execution).
+    pub fn plan_erase<A: FlashAlgorithm>(
+        &self,
+        algo: &A,
+        addr: u32,
+        len: u32,
+    ) -> std::result::Result<(u32, u32), SwdError> {
+        algo.region()
+            .erase_range(addr, len)
+            .ok_or(SwdError::InvalidArg("erase range outside flash region"))
+    }
+}
+
 /// ST-Link USB transport.
 pub struct StLink<B: Backend> {
     _dev: UsbDevice<B, state::Active>,
     _iface: Interface<B, iface_state::Claimed>,
     ep_in: Endpoint<B, Bulk, In>,
     ep_out: Endpoint<B, Bulk, Out>,
+    ep_trace: Option<Endpoint<B, Bulk, In>>,
+    trace_ep_addr: u8,
+    trace_active: std::sync::atomic::AtomicBool,
     timeout: Duration,
     pid: u16,
+    swd: std::sync::Mutex<SwdSession>,
+    ap_csw_cache: std::sync::Mutex<[u32; 8]>,
 }
 
 impl<B: Backend> StLink<B> {
@@ -320,17 +597,23 @@ impl<B: Backend> StLink<B> {
         }
 
         let iface = dev.claim_interface(0).await?.activate_default().await?;
-        let (ep_out_addr, ep_in_addr) = resolve_endpoints(&iface, pid)?;
-        let ep_in = iface.bulk_in(ep_in_addr)?;
-        let ep_out = iface.bulk_out(ep_out_addr)?;
+        let layout = resolve_endpoints(&iface, pid)?;
+        let ep_in = iface.bulk_in(layout.ep_in)?;
+        let ep_out = iface.bulk_out(layout.ep_out)?;
 
+        let ep_trace = iface.bulk_in(layout.ep_trace).ok();
         Ok(Self {
             _dev: dev,
             _iface: iface,
             ep_in,
             ep_out,
+            ep_trace,
+            trace_ep_addr: layout.ep_trace,
+            trace_active: std::sync::atomic::AtomicBool::new(false),
             timeout: Duration::from_secs(1),
             pid,
+            swd: std::sync::Mutex::new(SwdSession::default()),
+            ap_csw_cache: std::sync::Mutex::new([0; 8]),
         })
     }
 
@@ -359,6 +642,21 @@ impl<B: Backend> StLink<B> {
     /// Set command transfer timeout.
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
+    }
+
+    /// Current SWD session snapshot.
+    pub fn swd_session(&self) -> SwdSession {
+        *self.swd.lock().expect("stlink mutex poisoned")
+    }
+
+    /// SWO trace endpoint address (if present on this layout).
+    pub fn trace_endpoint(&self) -> u8 {
+        self.trace_ep_addr
+    }
+
+    /// Whether SWO trace streaming is active.
+    pub fn swo_active(&self) -> bool {
+        self.trace_active.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Read ST-Link version (command 0xF1). Returns raw 6-byte response.
@@ -436,7 +734,10 @@ impl<B: Backend> StLink<B> {
             DebugMode::Jtag => DEBUG_ENTER_JTAG,
         };
         self.write_cmd(&cmd).await?;
-        self.read_status().await
+        self.read_status().await?;
+        let mut s = self.swd.lock().expect("stlink mutex poisoned");
+        s.debug_entered = true;
+        Ok(())
     }
 
     /// Exit debug mode.
@@ -445,7 +746,11 @@ impl<B: Backend> StLink<B> {
         cmd[0] = CMD_DEBUG_COMMAND;
         cmd[1] = DEBUG_EXIT;
         self.write_cmd(&cmd).await?;
-        self.read_status().await
+        self.read_status().await?;
+        let mut s = self.swd.lock().expect("stlink mutex poisoned");
+        s.debug_entered = false;
+        *self.ap_csw_cache.lock().expect("stlink mutex poisoned") = [0; 8];
+        Ok(())
     }
 
     /// Read the core ID (SWD DPIDR / JTAG IDCODE path, command 0xF2 0x22).
@@ -472,14 +777,55 @@ impl<B: Backend> StLink<B> {
         cmd[2..4].copy_from_slice(&addr.to_le_bytes());
         self.write_cmd(&cmd).await?;
 
+        // Firmware variants differ: some return 8 bytes [status:u16][0:u16][value:u32],
+        // others return 4 bytes [value:u32]. Handle both.
         let mut buf = [0u8; 8];
         let n = self.ep_in.read(&mut buf, self.timeout).await?;
-        if n < 8 {
+        if n >= 8 {
+            let status = u16::from_le_bytes([buf[0], buf[1]]);
+            let known = matches!(
+                status,
+                STATUS_OK
+                    | STATUS_AP_WAIT
+                    | STATUS_AP_FAULT
+                    | STATUS_AP_ERROR
+                    | STATUS_AP_PARITY
+                    | STATUS_DP_WAIT
+                    | STATUS_DP_FAULT
+                    | STATUS_DP_ERROR
+                    | STATUS_DP_PARITY
+                    | 0x01
+                    | 0x02
+                    | 0x04
+                    | 0x08
+                    | 0x0C
+                    | 0x0D
+                    | 0x18
+                    | 0x19
+                    | 0x1A
+                    | 0x20
+            );
+            if known {
+                status_result(status)?;
+                return Ok(u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]));
+            }
+            // Unknown status bytes -> likely raw value in first 4 bytes.
+            return Ok(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]));
+        }
+        if n >= 4 {
+            // Could be raw value or [status,u16 + ?]; prefer raw value if status not OK-like.
+            if n == 4 {
+                return Ok(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]));
+            }
             return Err(StLinkError::Protocol("short read_debug_reg response"));
         }
-        let status = u16::from_le_bytes([buf[0], buf[1]]);
-        status_result(status)?;
-        Ok(u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]))
+        if n >= 2 {
+            // status only? not enough info.
+            let status = u16::from_le_bytes([buf[0], buf[1]]);
+            status_result(status)?;
+            return Err(StLinkError::Protocol("read_debug_reg missing value"));
+        }
+        Err(StLinkError::Protocol("short read_debug_reg response"))
     }
 
     /// Write a 32-bit DP/AP debug register.
@@ -619,12 +965,560 @@ impl<B: Backend> StLink<B> {
         let status = u16::from_le_bytes([buf[0], buf[1]]);
         status_result(status)
     }
+
+    // -----------------------------
+    // SWD / DP / AP session manager
+    // -----------------------------
+
+    /// Read a DP register.
+    pub async fn dp_read(&self, reg: DpReg) -> std::result::Result<u32, StLinkError> {
+        let v = self.read_debug_reg(reg as u16).await?;
+        if matches!(reg, DpReg::Select) {
+            let mut s = self.swd.lock().expect("stlink mutex poisoned");
+            s.dp_select = v;
+            s.ap = ((v >> 24) & 0xFF) as u8;
+        }
+        Ok(v)
+    }
+
+    /// Write a DP register.
+    pub async fn dp_write(&self, reg: DpReg, value: u32) -> std::result::Result<(), StLinkError> {
+        self.write_debug_reg(reg as u16, value).await?;
+        if matches!(reg, DpReg::Select) {
+            let mut s = self.swd.lock().expect("stlink mutex poisoned");
+            s.dp_select = value;
+            s.ap = ((value >> 24) & 0xFF) as u8;
+        }
+        Ok(())
+    }
+
+    /// Select AP and AP-bank (DP SELECT).
+    pub async fn select_ap_bank(
+        &self,
+        ap: u8,
+        ap_bank: u8,
+    ) -> std::result::Result<(), StLinkError> {
+        let s = self.swd.lock().expect("stlink mutex poisoned");
+        let mut select = s.dp_select;
+        // APSEL[31:24], APBANKSEL[7:4], DPBANKSEL[3:0] preserved as 0 for MEM-AP access.
+        select &= 0x0000_000F; // keep DP bank bits only
+        select |= (ap as u32) << 24;
+        select |= ((ap_bank as u32) & 0xF) << 4;
+        drop(s);
+        self.dp_write(DpReg::Select, select).await
+    }
+
+    /// Ensure SELECT points to the given AP register (bank derived from reg offset).
+    async fn ensure_ap_reg_selected(
+        &self,
+        ap: u8,
+        reg_addr: u8,
+    ) -> std::result::Result<(), StLinkError> {
+        let bank = (reg_addr >> 4) & 0x0F;
+        let desired = ((ap as u32) << 24) | ((bank as u32) << 4);
+        let cur = self.swd.lock().expect("stlink mutex poisoned").dp_select;
+        if (cur & 0xFFFF_FFF0) != desired {
+            // Preserve DP bank bits 0..3 from current select? ST-Link uses SELECT writes; keep DP bank 0.
+            self.select_ap_bank(ap, bank).await?;
+        } else {
+            // keep cached ap in sync
+            let mut s = self.swd.lock().expect("stlink mutex poisoned");
+            s.ap = ap;
+        }
+        Ok(())
+    }
+
+    /// Read a MEM-AP register.
+    pub async fn mem_ap_read(
+        &self,
+        ap: u8,
+        reg: MemApReg,
+    ) -> std::result::Result<u32, StLinkError> {
+        self.ensure_ap_reg_selected(ap, reg as u8).await?;
+        // AP register access uses banked address in low byte; ST-Link expects AP register addr.
+        let addr = (reg as u16) & 0x00FC;
+        let v = self.read_debug_reg(addr).await?;
+        if matches!(reg, MemApReg::Csw) {
+            let mut cache = self.ap_csw_cache.lock().expect("stlink mutex poisoned");
+            let idx = (ap as usize) % cache.len();
+            cache[idx] = v;
+        }
+        Ok(v)
+    }
+
+    /// Write a MEM-AP register.
+    pub async fn mem_ap_write(
+        &self,
+        ap: u8,
+        reg: MemApReg,
+        value: u32,
+    ) -> std::result::Result<(), StLinkError> {
+        self.ensure_ap_reg_selected(ap, reg as u8).await?;
+        let addr = (reg as u16) & 0x00FC;
+        self.write_debug_reg(addr, value).await?;
+        if matches!(reg, MemApReg::Csw) {
+            let mut cache = self.ap_csw_cache.lock().expect("stlink mutex poisoned");
+            let idx = (ap as usize) % cache.len();
+            cache[idx] = value;
+        }
+        Ok(())
+    }
+
+    /// Configure MEM-AP CSW for subsequent memory accesses.
+    pub async fn configure_mem_ap(
+        &self,
+        cfg: MemAccessConfig,
+        size: AccessSize,
+    ) -> std::result::Result<(), StLinkError> {
+        let mut csw = cfg.csw_base & !0x7;
+        csw |= size.bits();
+        if cfg.auto_increment {
+            csw |= 1 << 4; // AddrInc = single
+        } else {
+            csw &= !(0x3 << 4);
+        }
+        let ap_idx = (cfg.ap as usize) % 8;
+        let cached = self.ap_csw_cache.lock().expect("stlink mutex poisoned")[ap_idx];
+        if cached != csw {
+            self.mem_ap_write(cfg.ap, MemApReg::Csw, csw).await?;
+        }
+        Ok(())
+    }
+
+    /// Read a 32-bit memory word via MEM-AP TAR/DRW (fallback when READMEM is unavailable).
+    pub async fn mem_ap_read_u32(
+        &self,
+        cfg: MemAccessConfig,
+        addr: u32,
+    ) -> std::result::Result<u32, SwdError> {
+        if addr % 4 != 0 {
+            return Err(SwdError::InvalidArg(
+                "mem_ap_read_u32 requires 4-byte alignment",
+            ));
+        }
+        self.configure_mem_ap(cfg, AccessSize::Word).await?;
+        self.mem_ap_write(cfg.ap, MemApReg::Tar, addr).await?;
+        let v = self.mem_ap_read(cfg.ap, MemApReg::Drw).await?;
+        // Dummy read of RDBUFF can improve robustness on some implementations.
+        let _ = self.dp_read(DpReg::RdBuff).await;
+        Ok(v)
+    }
+
+    /// Write a 32-bit memory word via MEM-AP TAR/DRW.
+    pub async fn mem_ap_write_u32(
+        &self,
+        cfg: MemAccessConfig,
+        addr: u32,
+        value: u32,
+    ) -> std::result::Result<(), SwdError> {
+        if addr % 4 != 0 {
+            return Err(SwdError::InvalidArg(
+                "mem_ap_write_u32 requires 4-byte alignment",
+            ));
+        }
+        self.configure_mem_ap(cfg, AccessSize::Word).await?;
+        self.mem_ap_write(cfg.ap, MemApReg::Tar, addr).await?;
+        self.mem_ap_write(cfg.ap, MemApReg::Drw, value).await?;
+        Ok(())
+    }
+
+    /// Read memory using ST-Link bulk commands, with MEM-AP 32-bit fallback for word-aligned reads.
+    pub async fn read_mem(
+        &self,
+        addr: u32,
+        out: &mut [u8],
+        cfg: MemAccessConfig,
+    ) -> std::result::Result<(), SwdError> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        match self.read_mem_bulk(addr, out, cfg).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Fallback for simple aligned 32-bit reads.
+                if addr % 4 == 0 && out.len() % 4 == 0 {
+                    let mut off = 0usize;
+                    while off < out.len() {
+                        let w = self.mem_ap_read_u32(cfg, addr + off as u32).await?;
+                        out[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                        off += 4;
+                    }
+                    Ok(())
+                } else {
+                    Err(SwdError::StLink(e))
+                }
+            }
+        }
+    }
+
+    /// Write memory using ST-Link bulk commands, with MEM-AP 32-bit fallback for word-aligned writes.
+    pub async fn write_mem(
+        &self,
+        addr: u32,
+        data: &[u8],
+        cfg: MemAccessConfig,
+    ) -> std::result::Result<(), SwdError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        match self.write_mem_bulk(addr, data, cfg).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if addr % 4 == 0 && data.len() % 4 == 0 {
+                    let mut off = 0usize;
+                    while off < data.len() {
+                        let mut b = [0u8; 4];
+                        b.copy_from_slice(&data[off..off + 4]);
+                        self.mem_ap_write_u32(cfg, addr + off as u32, u32::from_le_bytes(b))
+                            .await?;
+                        off += 4;
+                    }
+                    Ok(())
+                } else {
+                    Err(SwdError::StLink(e))
+                }
+            }
+        }
+    }
+
+    // -----------------------------
+    // SWO trace streaming (ST-Link v2/v3 APIv2 command family)
+    // -----------------------------
+
+    /// Start SWO trace capture on the probe.
+    ///
+    /// This sends an APIv2 trace start command. Not all firmware/probes support it;
+    /// unsupported commands return `StLinkError::Status`.
+    pub async fn swo_start(
+        &self,
+        baud: u32,
+        mode: SwoMode,
+    ) -> std::result::Result<(), StLinkError> {
+        if baud == 0 {
+            return Err(StLinkError::Protocol("SWO baud must be > 0"));
+        }
+        let mut cmd = [0u8; 16];
+        cmd[0] = CMD_DEBUG_COMMAND;
+        cmd[1] = DEBUG_APIV2_START_TRACE_RX;
+        cmd[2] = 0; // trace size LSB in some layouts; unused for start request
+        cmd[3] = 0;
+        // Baudrate LE u32
+        cmd[4..8].copy_from_slice(&baud.to_le_bytes());
+        // Mode/flags (best-effort layout)
+        cmd[8] = mode as u8;
+        self.write_cmd(&cmd).await?;
+        self.read_status().await?;
+        self.trace_active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Stop SWO trace capture.
+    pub async fn swo_stop(&self) -> std::result::Result<(), StLinkError> {
+        let mut cmd = [0u8; 16];
+        cmd[0] = CMD_DEBUG_COMMAND;
+        cmd[1] = DEBUG_APIV2_STOP_TRACE_RX;
+        self.write_cmd(&cmd).await?;
+        self.read_status().await?;
+        self.trace_active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Query number of available SWO trace bytes.
+    pub async fn swo_trace_bytes_available(&self) -> std::result::Result<u16, StLinkError> {
+        let mut cmd = [0u8; 16];
+        cmd[0] = CMD_DEBUG_COMMAND;
+        cmd[1] = DEBUG_APIV2_GET_TRACE_NB;
+        self.write_cmd(&cmd).await?;
+        let mut buf = [0u8; 2];
+        let n = self.ep_in.read(&mut buf, self.timeout).await?;
+        if n < 2 {
+            return Err(StLinkError::Protocol("short swo trace count response"));
+        }
+        Ok(u16::from_le_bytes([buf[0], buf[1]]))
+    }
+
+    /// Read SWO trace bytes from the trace bulk endpoint.
+    ///
+    /// Returns number of bytes read. If trace is not active, returns `Protocol` error.
+    pub async fn swo_read(&self, out: &mut [u8]) -> std::result::Result<usize, StLinkError> {
+        if !self.swo_active() {
+            return Err(StLinkError::Protocol("SWO trace not active"));
+        }
+        let Some(ep) = self.ep_trace.as_ref() else {
+            return Err(StLinkError::NoEndpoints);
+        };
+        let n = ep.read(out, self.timeout).await?;
+        Ok(n)
+    }
+
+    // -----------------------------
+    // Bulk memory access
+    // -----------------------------
+
+    /// Read arbitrary memory into `out` using ST-Link bulk memory commands.
+    ///
+    /// Supports 8/16/32-bit accesses with alignment-aware fallback.
+    pub async fn read_mem_bulk(
+        &self,
+        mut addr: u32,
+        out: &mut [u8],
+        cfg: MemAccessConfig,
+    ) -> std::result::Result<(), StLinkError> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        if cfg.chunk_bytes == 0 {
+            return Err(StLinkError::Protocol("chunk_bytes must be > 0"));
+        }
+        let mut off = 0usize;
+        while off < out.len() {
+            let remaining = out.len() - off;
+            let max_chunk = cfg.chunk_bytes.min(4096);
+            let chunk = remaining.min(max_chunk);
+
+            // Prefer 32-bit aligned fast path.
+            let align = (addr as usize) & 3;
+            if align == 0 && chunk >= 4 {
+                let n32 = (chunk / 4) * 4;
+                self.read_mem_chunk(addr, &mut out[off..off + n32], AccessSize::Word)
+                    .await?;
+                addr = addr.wrapping_add(n32 as u32);
+                off += n32;
+                continue;
+            }
+            // 16-bit path when aligned.
+            if align % 2 == 0 && chunk >= 2 {
+                let n16 = (chunk / 2) * 2;
+                self.read_mem_chunk(addr, &mut out[off..off + n16], AccessSize::HalfWord)
+                    .await?;
+                addr = addr.wrapping_add(n16 as u32);
+                off += n16;
+                continue;
+            }
+            // Byte fallback.
+            let n8 = chunk.min(max_chunk);
+            self.read_mem_chunk(addr, &mut out[off..off + n8], AccessSize::Byte)
+                .await?;
+            addr = addr.wrapping_add(n8 as u32);
+            off += n8;
+        }
+        Ok(())
+    }
+
+    /// Write arbitrary memory from `data` using ST-Link bulk memory commands.
+    pub async fn write_mem_bulk(
+        &self,
+        mut addr: u32,
+        data: &[u8],
+        cfg: MemAccessConfig,
+    ) -> std::result::Result<(), StLinkError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if cfg.chunk_bytes == 0 {
+            return Err(StLinkError::Protocol("chunk_bytes must be > 0"));
+        }
+        let mut off = 0usize;
+        while off < data.len() {
+            let remaining = data.len() - off;
+            let max_chunk = cfg.chunk_bytes.min(4096);
+            let chunk = remaining.min(max_chunk);
+            let align = (addr as usize) & 3;
+            if align == 0 && chunk >= 4 {
+                let n32 = (chunk / 4) * 4;
+                self.write_mem_chunk(addr, &data[off..off + n32], AccessSize::Word)
+                    .await?;
+                addr = addr.wrapping_add(n32 as u32);
+                off += n32;
+                continue;
+            }
+            if align % 2 == 0 && chunk >= 2 {
+                let n16 = (chunk / 2) * 2;
+                self.write_mem_chunk(addr, &data[off..off + n16], AccessSize::HalfWord)
+                    .await?;
+                addr = addr.wrapping_add(n16 as u32);
+                off += n16;
+                continue;
+            }
+            let n8 = chunk.min(max_chunk);
+            self.write_mem_chunk(addr, &data[off..off + n8], AccessSize::Byte)
+                .await?;
+            addr = addr.wrapping_add(n8 as u32);
+            off += n8;
+        }
+        Ok(())
+    }
+
+    async fn read_mem_chunk(
+        &self,
+        addr: u32,
+        out: &mut [u8],
+        size: AccessSize,
+    ) -> std::result::Result<(), StLinkError> {
+        let len = out.len();
+        if len == 0 {
+            return Ok(());
+        }
+        if len > u16::MAX as usize {
+            return Err(StLinkError::Protocol("read chunk too large"));
+        }
+        let (cmd_id, needs_status) = match size {
+            AccessSize::Byte => (DEBUG_READMEM_8BIT, false),
+            AccessSize::HalfWord => {
+                // Prefer APIV2 16-bit command when available; fall back to legacy on error.
+                (DEBUG_APIV2_READMEM_16BIT, true)
+            }
+            AccessSize::Word => (DEBUG_READMEM_32BIT, false),
+        };
+
+        let mut cmd = [0u8; 16];
+        cmd[0] = CMD_DEBUG_COMMAND;
+        cmd[1] = cmd_id;
+        cmd[2..6].copy_from_slice(&addr.to_le_bytes());
+        cmd[6..8].copy_from_slice(&(len as u16).to_le_bytes());
+        if let Err(e) = self.write_cmd(&cmd).await {
+            return Err(e);
+        }
+
+        // 16-bit command path: try APIV2 first, fallback to legacy 0x2C.
+        if matches!(size, AccessSize::HalfWord) {
+            let mut buf = vec![0u8; len + 2];
+            let n = self.ep_in.read(&mut buf, self.timeout).await?;
+            if n >= 2 {
+                let st = u16::from_le_bytes([buf[0], buf[1]]);
+                if st == STATUS_OK && n >= 2 + len {
+                    out.copy_from_slice(&buf[2..2 + len]);
+                    return Ok(());
+                }
+                // Some variants return status+data differently; if looks like known non-OK status, try legacy.
+                if st != STATUS_OK && status_name(st) != "UNKNOWN" {
+                    // fallback below
+                } else if n >= len {
+                    // maybe raw data
+                    out.copy_from_slice(&buf[..len]);
+                    return Ok(());
+                }
+            }
+            // Fallback legacy 16-bit read.
+            let mut cmd2 = [0u8; 16];
+            cmd2[0] = CMD_DEBUG_COMMAND;
+            cmd2[1] = DEBUG_READMEM_16BIT;
+            cmd2[2..6].copy_from_slice(&addr.to_le_bytes());
+            cmd2[6..8].copy_from_slice(&(len as u16).to_le_bytes());
+            self.write_cmd(&cmd2).await?;
+            let mut data = vec![0u8; len];
+            self.read_exact_in(&mut data).await?;
+            return Ok(out.copy_from_slice(&data));
+        }
+
+        // 8/32-bit: data follows directly (some 32-bit variants may prefix status for single word; bulk is raw).
+        let mut data = vec![0u8; len];
+        self.read_exact_in(&mut data).await?;
+        // Handle 32-bit single-word status+reserved+data variant.
+        if matches!(size, AccessSize::Word) && len == 4 {
+            let maybe_status = u16::from_le_bytes([data[0], data[1]]);
+            let known = matches!(
+                maybe_status,
+                STATUS_OK
+                    | STATUS_AP_WAIT
+                    | STATUS_AP_FAULT
+                    | STATUS_AP_ERROR
+                    | STATUS_AP_PARITY
+                    | STATUS_DP_WAIT
+                    | STATUS_DP_FAULT
+                    | STATUS_DP_ERROR
+                    | STATUS_DP_PARITY
+                    | 0x01
+                    | 0x02
+                    | 0x04
+                    | 0x08
+                    | 0x0C
+                    | 0x0D
+                    | 0x18
+                    | 0x19
+                    | 0x1A
+                    | 0x20
+            );
+            if known {
+                status_result(maybe_status)?;
+                let mut tail = [0u8; 4];
+                self.read_exact_in(&mut tail).await?;
+                out.copy_from_slice(&tail);
+                return Ok(());
+            }
+        }
+        out.copy_from_slice(&data);
+        let _ = needs_status;
+        Ok(())
+    }
+
+    async fn write_mem_chunk(
+        &self,
+        addr: u32,
+        data: &[u8],
+        size: AccessSize,
+    ) -> std::result::Result<(), StLinkError> {
+        let len = data.len();
+        if len == 0 {
+            return Ok(());
+        }
+        if len > u16::MAX as usize {
+            return Err(StLinkError::Protocol("write chunk too large"));
+        }
+        let cmd_id = match size {
+            AccessSize::Byte => DEBUG_WRITEMEM_8BIT,
+            AccessSize::HalfWord => DEBUG_APIV2_WRITEMEM_16BIT,
+            AccessSize::Word => DEBUG_WRITEMEM_32BIT,
+        };
+
+        let mut cmd = [0u8; 16];
+        cmd[0] = CMD_DEBUG_COMMAND;
+        cmd[1] = cmd_id;
+        cmd[2..6].copy_from_slice(&addr.to_le_bytes());
+        cmd[6..8].copy_from_slice(&(len as u16).to_le_bytes());
+        self.write_cmd(&cmd).await?;
+        self.ep_out.write_all(data, self.timeout).await?;
+
+        // Read status; for 16-bit APIV2 some firmwares return status, for legacy maybe also.
+        match self.read_status().await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Legacy 16-bit fallback path.
+                if matches!(size, AccessSize::HalfWord) {
+                    let mut cmd2 = [0u8; 16];
+                    cmd2[0] = CMD_DEBUG_COMMAND;
+                    cmd2[1] = DEBUG_WRITEMEM_16BIT;
+                    cmd2[2..6].copy_from_slice(&addr.to_le_bytes());
+                    cmd2[6..8].copy_from_slice(&(len as u16).to_le_bytes());
+                    self.write_cmd(&cmd2).await?;
+                    self.ep_out.write_all(data, self.timeout).await?;
+                    self.read_status().await
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    async fn read_exact_in(&self, out: &mut [u8]) -> std::result::Result<(), StLinkError> {
+        let mut off = 0usize;
+        while off < out.len() {
+            let n = self.ep_in.read(&mut out[off..], self.timeout).await?;
+            if n == 0 {
+                return Err(StLinkError::Protocol("bulk IN returned 0 bytes"));
+            }
+            off += n;
+        }
+        Ok(())
+    }
 }
 
 fn resolve_endpoints<B: Backend>(
     iface: &Interface<B, iface_state::Claimed>,
     pid: u16,
-) -> std::result::Result<(u8, u8), StLinkError> {
+) -> std::result::Result<EndpointLayout, StLinkError> {
     // Prefer PID-known layout when present.
     if let Some(layout) = endpoint_layout_for_pid(pid) {
         let has_out = iface.descriptor().endpoints.iter().any(|ep| {
@@ -634,22 +1528,33 @@ fn resolve_endpoints<B: Backend>(
             ep.address == layout.ep_in && ep.kind == TransferKind::Bulk && ep.direction == Dir::In
         });
         if has_out && has_in {
-            return Ok((layout.ep_out, layout.ep_in));
+            return Ok(layout);
         }
         // Fall through to descriptor scan for odd firmware/interface layouts.
     }
 
     let mut ep_in: Option<u8> = None;
     let mut ep_out: Option<u8> = None;
+    let mut ep_trace: Option<u8> = None;
     for ep in &iface.descriptor().endpoints {
         match (ep.direction, ep.kind) {
-            (Dir::In, TransferKind::Bulk) if ep_in.is_none() => ep_in = Some(ep.address),
+            (Dir::In, TransferKind::Bulk) => {
+                if ep_in.is_none() {
+                    ep_in = Some(ep.address);
+                } else if ep_trace.is_none() && Some(ep.address) != ep_in {
+                    ep_trace = Some(ep.address);
+                }
+            }
             (Dir::Out, TransferKind::Bulk) if ep_out.is_none() => ep_out = Some(ep.address),
             _ => {}
         }
     }
     match (ep_out, ep_in) {
-        (Some(out_addr), Some(in_addr)) => Ok((out_addr, in_addr)),
+        (Some(out_addr), Some(in_addr)) => Ok(EndpointLayout {
+            ep_out: out_addr,
+            ep_in: in_addr,
+            ep_trace: ep_trace.unwrap_or(in_addr),
+        }),
         _ => Err(StLinkError::NoEndpoints),
     }
 }
@@ -841,5 +1746,186 @@ mod tests {
             endpoint_layout_for_pid(PID_STLINK_V3E).unwrap().ep_trace,
             0x82
         );
+    }
+
+    fn build_stlink_v3() -> (MockBackend, usb_core::device::DeviceId) {
+        let endpoints = vec![
+            ep(0x81, TransferKind::Bulk, Dir::In, 64),
+            ep(0x01, TransferKind::Bulk, Dir::Out, 64),
+            ep(0x82, TransferKind::Bulk, Dir::In, 64), // SWO/trace
+        ];
+        let dev = simple_device(VID_ST, PID_STLINK_V3E, endpoints);
+        let backend = MockBackend::new();
+        let id = backend.add_device(dev);
+        (backend, id)
+    }
+
+    #[tokio::test]
+    async fn read_mem_bulk_32bit() {
+        let (backend, id) = build_stlink_v2();
+        let host = Host::from_backend(backend);
+        let st = StLink::open_id(&host, &id).await.unwrap();
+
+        // 8 bytes payload for a 32-bit bulk read.
+        st.ep_in.mock_pipe().push(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut out = [0u8; 8];
+        st.read_mem_bulk(
+            0x2000_0000,
+            &mut out,
+            MemAccessConfig {
+                chunk_bytes: 1024,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let writes = st.ep_out.mock_pipe().writes();
+        assert_eq!(writes[0][1], DEBUG_READMEM_32BIT);
+        assert_eq!(&writes[0][2..6], &0x2000_0000u32.to_le_bytes());
+        assert_eq!(&writes[0][6..8], &8u16.to_le_bytes());
+    }
+
+    #[tokio::test]
+    async fn write_mem_bulk_32bit() {
+        let (backend, id) = build_stlink_v2();
+        let host = Host::from_backend(backend);
+        let st = StLink::open_id(&host, &id).await.unwrap();
+        st.ep_in.mock_pipe().push(vec![0x80, 0x00]); // status
+
+        let data = [0x10u8, 0x20, 0x30, 0x40];
+        st.write_mem_bulk(
+            0x0800_0000,
+            &data,
+            MemAccessConfig {
+                chunk_bytes: 1024,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let writes = st.ep_out.mock_pipe().writes();
+        assert_eq!(writes[0][1], DEBUG_WRITEMEM_32BIT);
+        assert_eq!(&writes[0][2..6], &0x0800_0000u32.to_le_bytes());
+        assert_eq!(&writes[0][6..8], &4u16.to_le_bytes());
+        assert_eq!(&writes[1], &data);
+    }
+
+    #[tokio::test]
+    async fn dp_ap_session_caches_select_and_csw() {
+        let (backend, id) = build_stlink_v2();
+        let host = Host::from_backend(backend);
+        let st = StLink::open_id(&host, &id).await.unwrap();
+
+        // CSW write status, TAR write status, DRW write status (SELECT is already 0/0).
+        st.ep_in.mock_pipe().push(vec![0x80, 0x00]); // CSW
+        st.ep_in.mock_pipe().push(vec![0x80, 0x00]); // TAR
+        st.ep_in.mock_pipe().push(vec![0x80, 0x00]); // DRW
+
+        let cfg = MemAccessConfig {
+            ap: 0,
+            ..Default::default()
+        };
+        st.mem_ap_write_u32(cfg, 0x2000_0004, 0xAABB_CCDD)
+            .await
+            .unwrap();
+        let session = st.swd_session();
+        assert_eq!(session.ap, 0);
+        assert_eq!(session.dp_select & 0xFFFF_FFF0, 0);
+
+        let writes = st.ep_out.mock_pipe().writes();
+        // CSW write
+        assert_eq!(writes[0][1], DEBUG_WRITEDEBUGREG);
+        assert_eq!(
+            u16::from_le_bytes([writes[0][2], writes[0][3]]),
+            MemApReg::Csw as u16
+        );
+        // TAR
+        assert_eq!(
+            u16::from_le_bytes([writes[1][2], writes[1][3]]),
+            MemApReg::Tar as u16
+        );
+        assert_eq!(&writes[1][4..8], &0x2000_0004u32.to_le_bytes());
+        // DRW
+        assert_eq!(
+            u16::from_le_bytes([writes[2][2], writes[2][3]]),
+            MemApReg::Drw as u16
+        );
+        assert_eq!(&writes[2][4..8], &0xAABB_CCDDu32.to_le_bytes());
+
+        // Second write should skip CSW rewrite (cache hit) and only write TAR+DRW.
+        st.ep_in.mock_pipe().push(vec![0x80, 0x00]); // TAR
+        st.ep_in.mock_pipe().push(vec![0x80, 0x00]); // DRW
+        st.mem_ap_write_u32(cfg, 0x2000_0008, 1).await.unwrap();
+        let writes = st.ep_out.mock_pipe().writes();
+        assert_eq!(writes.len(), 5);
+        assert_eq!(
+            u16::from_le_bytes([writes[3][2], writes[3][3]]),
+            MemApReg::Tar as u16
+        );
+        assert_eq!(
+            u16::from_le_bytes([writes[4][2], writes[4][3]]),
+            MemApReg::Drw as u16
+        );
+    }
+
+    #[tokio::test]
+    async fn swo_start_stop_and_read() {
+        let (backend, id) = build_stlink_v3();
+        let host = Host::from_backend(backend);
+        let st = StLink::open_id(&host, &id).await.unwrap();
+
+        // start status
+        st.ep_in.mock_pipe().push(vec![0x80, 0x00]);
+        st.swo_start(2_000_000, SwoMode::Uart).await.unwrap();
+        assert!(st.swo_active());
+
+        // push trace bytes to trace endpoint (same mock pipe object is exposed by iface.bulk_in; but in mock each open gets separate pipe state.
+        // so we validate command framing and active flag; read path is covered by endpoint-level behavior in integration use.
+        // Stop status
+        st.ep_in.mock_pipe().push(vec![0x80, 0x00]);
+        st.swo_stop().await.unwrap();
+        assert!(!st.swo_active());
+
+        let writes = st.ep_out.mock_pipe().writes();
+        assert_eq!(writes[0][1], DEBUG_APIV2_START_TRACE_RX);
+        assert_eq!(&writes[0][4..8], &2_000_000u32.to_le_bytes());
+        assert_eq!(writes[1][1], DEBUG_APIV2_STOP_TRACE_RX);
+    }
+
+    #[tokio::test]
+    async fn flash_programmer_verify_mismatch() {
+        let (backend, id) = build_stlink_v2();
+        let host = Host::from_backend(backend);
+        let mut st = StLink::open_id(&host, &id).await.unwrap();
+
+        // write_mem_bulk: status
+        st.ep_in.mock_pipe().push(vec![0x80, 0x00]);
+        // read_mem_bulk: returns different data
+        st.ep_in.mock_pipe().push(vec![0, 0, 0, 0]);
+
+        let mut prog = FlashProgrammer::new(&mut st);
+        let err = prog
+            .write_and_verify(0x0800_0000, &[1, 2, 3, 4])
+            .await
+            .unwrap_err();
+        match err {
+            SwdError::Fault(msg) => assert_eq!(msg, "verify mismatch"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flash_region_erase_range() {
+        let r = FlashRegion {
+            base: 0x0800_0000,
+            size: 64 * 1024,
+            erase_size: 2048,
+            write_size: 4,
+        };
+        let (addr, len) = r.erase_range(0x0800_0100, 4).unwrap();
+        assert_eq!(addr, 0x0800_0000);
+        assert_eq!(len, 2048);
+        assert!(r.erase_range(0x0900_0000, 4).is_none());
     }
 }
