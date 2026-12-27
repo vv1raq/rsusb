@@ -66,7 +66,7 @@ pub use iso::{IsoInBuffer, IsoMissedPolicy, IsoOutBuffer, IsoPacket, IsoPacketSt
 
 /// Host entry point parameterized by a backend.
 ///
-/// With the `backend-nusb` feature enabled, use [`Host::new`]. Otherwise build
+/// With the `backend-nusb` feature enabled, use `Host::new()`. Otherwise build
 /// a host from any backend with [`Host::from_backend`].
 pub struct Host<B: backend::Backend> {
     backend: B,
