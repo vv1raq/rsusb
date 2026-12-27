@@ -1,10 +1,22 @@
 [package]
-name = "usb-core"
-description = "Cross-platform async USB core with typestate API"
+name = "rsusb-core"
+description = "Cross-platform async user-space USB stack with typestate API"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "usb_core"
+path = "src/lib.rs"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["rt-tokio"]
