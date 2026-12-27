@@ -130,6 +130,11 @@ impl<B: Backend> Endpoint<B, Bulk, In> {
             _ => return Err(UsbError::Unsupported("wrong pipe type")),
         };
         let n = res?;
+        if n > buf.len() || n > owned.len() {
+            return Err(UsbError::Backend(
+                "bulk IN returned more bytes than the buffer holds".into(),
+            ));
+        }
         buf[..n].copy_from_slice(&owned[..n]);
         Ok(n)
     }
@@ -172,8 +177,10 @@ impl<B: Backend> Endpoint<B, Bulk, Out> {
     pub async fn write_all(&self, mut data: &[u8], timeout: Duration) -> Result<()> {
         while !data.is_empty() {
             let n = self.write(data, timeout).await?;
-            if n == 0 {
-                return Err(UsbError::Protocol("bulk OUT wrote 0 bytes".into()));
+            if n == 0 || n > data.len() {
+                return Err(UsbError::Protocol(
+                    "bulk OUT returned an invalid transfer length".into(),
+                ));
             }
             data = &data[n..];
         }
@@ -205,6 +212,11 @@ impl<B: Backend> Endpoint<B, Interrupt, In> {
             _ => return Err(UsbError::Unsupported("wrong pipe type")),
         };
         let n = res?;
+        if n > buf.len() || n > owned.len() {
+            return Err(UsbError::Backend(
+                "interrupt IN returned more bytes than the buffer holds".into(),
+            ));
+        }
         buf[..n].copy_from_slice(&owned[..n]);
         Ok(n)
     }
@@ -518,25 +530,19 @@ impl<B: Backend> Endpoint<B, Isochronous, Out> {
 impl<B: Backend, T: TransferType, D: Direction> Endpoint<B, T, D> {
     pub(crate) fn open_any(iface: &Arc<Iface<B>>, desc: EndpointDescriptor) -> Result<Self> {
         match (T::KIND, D::DIR) {
-            (TransferKind::Bulk, Dir::In) => Ok(unsafe_transmute_endpoint(
+            (TransferKind::Bulk, Dir::In) => Ok(retype_endpoint(
                 Endpoint::<B, Bulk, In>::open_typed(iface, desc)?,
             )),
-            (TransferKind::Bulk, Dir::Out) => {
-                Ok(unsafe_transmute_endpoint(
-                    Endpoint::<B, Bulk, Out>::open_typed(iface, desc)?,
-                ))
-            }
-            (TransferKind::Interrupt, Dir::In) => {
-                Ok(unsafe_transmute_endpoint(
-                    Endpoint::<B, Interrupt, In>::open_typed(iface, desc)?,
-                ))
-            }
-            (TransferKind::Interrupt, Dir::Out) => {
-                Ok(unsafe_transmute_endpoint(
-                    Endpoint::<B, Interrupt, Out>::open_typed(iface, desc)?,
-                ))
-            }
-            (TransferKind::Isochronous, _) => Err(UsbError::Buffer(
+            (TransferKind::Bulk, Dir::Out) => Ok(retype_endpoint(
+                Endpoint::<B, Bulk, Out>::open_typed(iface, desc)?,
+            )),
+            (TransferKind::Interrupt, Dir::In) => Ok(retype_endpoint(
+                Endpoint::<B, Interrupt, In>::open_typed(iface, desc)?,
+            )),
+            (TransferKind::Interrupt, Dir::Out) => Ok(retype_endpoint(
+                Endpoint::<B, Interrupt, Out>::open_typed(iface, desc)?,
+            )),
+            (TransferKind::Isochronous, _) => Err(UsbError::Unsupported(
                 "isochronous endpoints require packets_per_urb; use Interface::iso_in/iso_out",
             )),
             _ => Err(UsbError::Unsupported(
@@ -546,35 +552,8 @@ impl<B: Backend, T: TransferType, D: Direction> Endpoint<B, T, D> {
     }
 }
 
-impl<B: Backend> Endpoint<B, Isochronous, In> {
-    /// Open a validated isochronous IN endpoint.
-    pub fn open(
-        iface: &Arc<Iface<B>>,
-        desc: EndpointDescriptor,
-        packets_per_urb: usize,
-    ) -> Result<Self> {
-        Self::open_typed(iface, desc, packets_per_urb)
-    }
-}
-
-impl<B: Backend> Endpoint<B, Isochronous, Out> {
-    /// Open a validated isochronous OUT endpoint.
-    pub fn open(
-        iface: &Arc<Iface<B>>,
-        desc: EndpointDescriptor,
-        packets_per_urb: usize,
-    ) -> Result<Self> {
-        Self::open_typed(iface, desc, packets_per_urb)
-    }
-}
-
-fn unsafe_transmute_endpoint<
-    B: Backend,
-    T1: TransferType,
-    D1: Direction,
-    T2: TransferType,
-    D2: Direction,
->(
+/// Re-tag an endpoint whose compile-time marker matches its actual pipe kind.
+fn retype_endpoint<B: Backend, T1: TransferType, D1: Direction, T2: TransferType, D2: Direction>(
     ep: Endpoint<B, T1, D1>,
 ) -> Endpoint<B, T2, D2> {
     Endpoint {

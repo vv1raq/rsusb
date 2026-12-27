@@ -1,22 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// USB device speed as reported by the backend/OS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum Speed {
-    /// Low speed (1.5 Mbit/s).
-    Low,
-    /// Full speed (12 Mbit/s).
-    Full,
-    /// High speed (480 Mbit/s).
-    High,
-    /// SuperSpeed (5 Gbit/s).
-    Super,
-    /// SuperSpeed+.
-    SuperPlus,
-    /// Unknown or not reported.
-    Unknown,
-}
+pub use crate::device::Speed;
 
 /// A device descriptor snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

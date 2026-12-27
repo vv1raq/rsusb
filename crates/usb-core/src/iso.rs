@@ -183,10 +183,7 @@ impl IsoOutBuffer {
     /// Iterate over packet payload slices and statuses.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], IsoPacketStatus)> + '_ {
         self.packets.iter().map(move |p| {
-            let end = p
-                .offset
-                .saturating_add(p.requested_len)
-                .min(self.data.len());
+            let end = p.offset.saturating_add(p.actual_len).min(self.data.len());
             let start = p.offset.min(end);
             (&self.data[start..end], p.status)
         })

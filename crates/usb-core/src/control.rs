@@ -1,5 +1,5 @@
 use crate::backend::{Backend, DeviceHandle};
-use crate::error::Result;
+use crate::error::{Result, UsbError};
 use core::marker::PhantomData;
 use core::time::Duration;
 
@@ -248,9 +248,14 @@ impl<'d, B: Backend> ControlPipe<'d, B> {
     }
 
     /// Execute a typed OUT control transfer.
+    ///
+    /// Returns [`UsbError::Buffer`] when `data` is longer than the 16-bit
+    /// `wLength` field can represent.
     pub async fn out_transfer(&self, req: ControlRequest<Out>, data: &[u8]) -> Result<usize> {
+        let length = u16::try_from(data.len())
+            .map_err(|_| UsbError::Buffer("control OUT data exceeds 65535 bytes"))?;
         let mut setup = req.build();
-        setup.length = u16::try_from(data.len()).unwrap_or(u16::MAX);
+        setup.length = length;
         self.dev.control_out(setup, data, self.timeout).await
     }
 }

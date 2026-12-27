@@ -23,15 +23,21 @@ pub mod state {
 pub struct Interface<B: Backend, S, const N: u8 = 0> {
     handle: Arc<Iface<B>>,
     desc: InterfaceDescriptor,
+    alts: Arc<[InterfaceDescriptor]>,
     released: bool,
     _state: PhantomData<S>,
 }
 
 impl<B: Backend, const N: u8> Interface<B, state::Unclaimed, N> {
-    pub(crate) fn new(handle: Iface<B>, desc: InterfaceDescriptor) -> Self {
+    pub(crate) fn new(
+        handle: Iface<B>,
+        desc: InterfaceDescriptor,
+        alts: Arc<[InterfaceDescriptor]>,
+    ) -> Self {
         Self {
             handle: Arc::new(handle),
             desc,
+            alts,
             released: false,
             _state: PhantomData,
         }
@@ -41,27 +47,43 @@ impl<B: Backend, const N: u8> Interface<B, state::Unclaimed, N> {
     pub async fn activate(mut self) -> Result<Interface<B, state::Claimed, N>> {
         let handle = self.handle.clone();
         let desc = self.desc.clone();
+        let alts = self.alts.clone();
         self.released = true; // transfer ownership; prevent OS release on drop of Unclaimed
         Ok(Interface {
             handle,
             desc,
+            alts,
             released: false,
             _state: PhantomData,
         })
     }
 
     /// Select a different alternate setting and activate.
+    ///
+    /// The alternate setting is validated against the interface descriptors
+    /// discovered at claim time, and the returned interface exposes the
+    /// endpoints of the selected setting. Invalid alternate settings return
+    /// [`UsbError::NoInterface`] without touching the device.
     pub async fn activate_alt(mut self, alt: u8) -> Result<Interface<B, state::Claimed, N>> {
+        let target = self
+            .alts
+            .iter()
+            .find(|d| d.alt_setting == alt)
+            .cloned()
+            .ok_or(UsbError::NoInterface {
+                iface: self.desc.number,
+                alt,
+            })?;
         if alt != self.desc.alt_setting {
             self.handle.set_alt_setting(alt).await?;
         }
         let handle = self.handle.clone();
-        let mut desc = self.desc.clone();
-        desc.alt_setting = alt;
+        let alts = self.alts.clone();
         self.released = true;
         Ok(Interface {
             handle,
-            desc,
+            desc: target,
+            alts,
             released: false,
             _state: PhantomData,
         })
@@ -126,7 +148,7 @@ impl<B: Backend, const N: u8> Interface<B, state::Claimed, N> {
     /// transfer and must match buffers used with the endpoint/stream.
     pub fn iso_in(&self, addr: u8, packets_per_urb: usize) -> Result<Endpoint<B, Isochronous, In>> {
         let ep = self.find_endpoint(addr, TransferKind::Isochronous, Dir::In)?;
-        Endpoint::<B, Isochronous, In>::open(&self.handle, ep, packets_per_urb)
+        Endpoint::<B, Isochronous, In>::open_typed(&self.handle, ep, packets_per_urb)
     }
 
     /// Open an isochronous OUT endpoint.
@@ -139,7 +161,7 @@ impl<B: Backend, const N: u8> Interface<B, state::Claimed, N> {
         packets_per_urb: usize,
     ) -> Result<Endpoint<B, Isochronous, Out>> {
         let ep = self.find_endpoint(addr, TransferKind::Isochronous, Dir::Out)?;
-        Endpoint::<B, Isochronous, Out>::open(&self.handle, ep, packets_per_urb)
+        Endpoint::<B, Isochronous, Out>::open_typed(&self.handle, ep, packets_per_urb)
     }
 
     /// Clear a halt/stall condition on an endpoint.

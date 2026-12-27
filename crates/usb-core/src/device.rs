@@ -192,7 +192,13 @@ impl<B: Backend> UsbDevice<B, state::Active> {
             .find(|i| i.number == number && i.alt_setting == alt)
             .cloned()
             .ok_or(UsbError::NoInterface { iface: number, alt })?;
+        let alts: Vec<_> = config
+            .interfaces
+            .iter()
+            .filter(|i| i.number == number)
+            .cloned()
+            .collect();
         let handle = self.handle.claim_interface(number, alt).await?;
-        Ok(Interface::new(handle, iface_desc))
+        Ok(Interface::new(handle, iface_desc, alts.into()))
     }
 }
