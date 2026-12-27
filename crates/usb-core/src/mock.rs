@@ -611,7 +611,7 @@ struct IsoInPipeState {
 
 /// Mock isochronous IN pipe.
 ///
-/// Push a frame with [`push_frame`]; each submit consumes one frame and fills
+/// Push a frame with [`Self::push_frame`]; each submit consumes one frame and fills
 /// the provided `IsoInBuffer`.
 #[derive(Clone)]
 pub struct MockIsoInPipe {
