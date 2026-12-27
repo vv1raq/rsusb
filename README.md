@@ -352,6 +352,7 @@ Features:
 - PID-aware endpoint selection (V2 vs V2-1/V3 layouts) with descriptor autodiscovery fallback; optional trace endpoint
 - Probe queries: `GET_VERSION`/`GET_VERSION_EX` (cached), mode, target voltage (OpenOCD formula)
 - Debug session control: enter SWD/JTAG, exit debug, exit DFU, reset, halt/run/step (DHCSR)
+- High-level workflow: `connect_swd` / `connect_jtag` (optional frequency, debug power-up, DPIDR/IDCODE scan, reset policy), `core_halted`, SWO+ITM drain helper
 - Core/debug access: core ID (`READ_IDCODES`), read/write 32-bit debug registers (`READ/WRITEDEBUGREG`, 32-bit addr)
 - SWD/DP/AP: DAP register access (`READ/WRITE_DAP_REG`), DP SELECT/CTRL/STAT helpers, AP init/close, MEM-AP CSW/TAR/DRW helpers
 - Memory access: 8/16/32-bit bulk commands with AP/CSW fields and `GETLASTRWSTATUS(2)`, plus MEM-AP fallback for aligned 32-bit access on unsupported bulk commands

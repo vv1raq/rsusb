@@ -123,6 +123,9 @@ const DHCSR_C_DEBUGEN: u32 = 1 << 0;
 const DHCSR_C_HALT: u32 = 1 << 1;
 const DHCSR_C_STEP: u32 = 1 << 2;
 const DHCSR_C_MASKINTS: u32 = 1 << 3;
+const DCB_AIRCR: u32 = 0xE000_ED0C;
+const AIRCR_VECTKEY: u32 = 0x05FA << 16;
+const AIRCR_SYSRESETREQ: u32 = 1 << 2;
 
 /// SWO trace mode (ST-Link API v2/v3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +268,78 @@ pub enum DebugMode {
     Swd,
     /// JTAG.
     Jtag,
+}
+
+/// Target reset policy for high-level connect workflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetPolicy {
+    /// Do not reset or halt the target.
+    None,
+    /// Request a Cortex-M software reset via AIRCR.SYSRESETREQ.
+    Software,
+    /// Drive hardware reset through the ST-Link (RESETSYS/NRST).
+    Hardware,
+    /// Halt the core using DHCSR.
+    Halt,
+    /// Hardware reset, then halt the core.
+    HardwareThenHalt,
+}
+
+/// Options for high-level SWD connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwdConnectOptions {
+    /// Requested SWD clock in Hz (  keeps the probe default).
+    pub frequency_hz: u32,
+    /// Reset policy applied after entering debug mode.
+    pub reset: ResetPolicy,
+    /// Number of AP slots to scan after power-up (  disables scan).
+    pub ap_scan_count: u8,
+}
+
+impl Default for SwdConnectOptions {
+    fn default() -> Self {
+        Self {
+            frequency_hz: 0,
+            reset: ResetPolicy::None,
+            ap_scan_count: 8,
+        }
+    }
+}
+
+/// Result of a high-level SWD connect workflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwdConnectInfo {
+    /// DP IDCODE (DPIDR).
+    pub dpidr: u32,
+    /// CTRL/STAT value after debug power-up request.
+    pub ctrl_stat: u32,
+    /// Discovered MEM-APs as (ap, idr).
+    pub mem_aps: Vec<(u8, u32)>,
+}
+
+/// Options for high-level JTAG connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JtagConnectOptions {
+    /// Requested JTAG clock in Hz (  keeps the probe default; V3+ only).
+    pub frequency_hz: u32,
+    /// Reset policy applied after entering debug mode.
+    pub reset: ResetPolicy,
+}
+
+impl Default for JtagConnectOptions {
+    fn default() -> Self {
+        Self {
+            frequency_hz: 0,
+            reset: ResetPolicy::None,
+        }
+    }
+}
+
+/// Result of a high-level JTAG connect workflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JtagConnectInfo {
+    /// IDCODEs reported by the probe.
+    pub idcodes: Vec<u32>,
 }
 
 /// Parsed ST-Link version (from GET_VERSION / GET_VERSION_EX responses).
@@ -1348,6 +1423,106 @@ impl<B: Backend> StLink<B> {
         cmd[2..4].copy_from_slice(&divisor.to_le_bytes());
         self.write_cmd(&cmd).await?;
         self.read_status().await
+    }
+
+    /// Set JTAG clock frequency in Hz (API v3/V4 only).
+    pub async fn jtag_set_frequency_hz(&self, hz: u32) -> std::result::Result<(), StLinkError> {
+        let ver = self.version().await?;
+        let khz = hz / 1000;
+        if !ver.is_api_v3() {
+            return Err(StLinkError::Protocol(
+                "JTAG frequency change is only supported on ST-Link V3/V4",
+            ));
+        }
+        let map = self.get_com_freq(true).await?;
+        let index = match_speed_index(&map, khz);
+        let (speed, _) = map[index];
+        self.set_com_freq(true, speed).await
+    }
+
+    /// Request a Cortex-M software reset via `AIRCR.SYSRESETREQ`.
+    pub async fn software_reset(&self) -> std::result::Result<(), StLinkError> {
+        self.write_debug_reg(DCB_AIRCR, AIRCR_VECTKEY | AIRCR_SYSRESETREQ)
+            .await
+    }
+
+    /// Apply a target reset/halt policy.
+    pub async fn apply_reset_policy(
+        &self,
+        policy: ResetPolicy,
+    ) -> std::result::Result<(), StLinkError> {
+        match policy {
+            ResetPolicy::None => Ok(()),
+            ResetPolicy::Software => self.software_reset().await,
+            ResetPolicy::Hardware => self.reset_target().await,
+            ResetPolicy::Halt => self.halt().await,
+            ResetPolicy::HardwareThenHalt => {
+                self.reset_target().await?;
+                self.halt().await
+            }
+        }
+    }
+
+    /// High-level SWD connect workflow: optional frequency setup, debug enter,
+    /// DP sticky-error clear, debug power-up, DPIDR read, optional AP scan,
+    /// then reset policy.
+    pub async fn connect_swd(
+        &self,
+        options: SwdConnectOptions,
+    ) -> std::result::Result<SwdConnectInfo, StLinkError> {
+        if options.frequency_hz != 0 {
+            // Best-effort: some firmware needs mode entered before SWD freq.
+            // Try before enter, then retry after enter on error.
+            if self
+                .swd_set_frequency_hz(options.frequency_hz)
+                .await
+                .is_err()
+            {
+                self.enter_debug(DebugMode::Swd).await?;
+                self.swd_set_frequency_hz(options.frequency_hz).await?;
+            } else {
+                self.enter_debug(DebugMode::Swd).await?;
+            }
+        } else {
+            self.enter_debug(DebugMode::Swd).await?;
+        }
+
+        let _ = self.dp_clear_sticky_errors().await;
+        let ctrl_stat = self.dp_power_up_debug().await?;
+        let dpidr = self.dp_read_idcode().await?;
+        let mem_aps = if options.ap_scan_count == 0 {
+            Vec::new()
+        } else {
+            self.discover_mem_aps(options.ap_scan_count).await
+        };
+        self.apply_reset_policy(options.reset).await?;
+        Ok(SwdConnectInfo {
+            dpidr,
+            ctrl_stat,
+            mem_aps,
+        })
+    }
+
+    /// High-level JTAG connect workflow: debug enter, optional V3 frequency
+    /// setup, IDCODE scan, then reset policy.
+    pub async fn connect_jtag(
+        &self,
+        options: JtagConnectOptions,
+    ) -> std::result::Result<JtagConnectInfo, StLinkError> {
+        self.enter_debug(DebugMode::Jtag).await?;
+        if options.frequency_hz != 0 {
+            self.jtag_set_frequency_hz(options.frequency_hz).await?;
+        }
+        let _ = self.dp_clear_sticky_errors().await;
+        let _ = self.dp_power_up_debug().await;
+        let idcodes = self.jtag_read_idcodes().await?;
+        self.apply_reset_policy(options.reset).await?;
+        Ok(JtagConnectInfo { idcodes })
+    }
+
+    /// Scan JTAG IDCODEs (alias for [`Self::jtag_read_idcodes`]).
+    pub async fn scan_jtag_chain(&self) -> std::result::Result<Vec<u32>, StLinkError> {
+        self.jtag_read_idcodes().await
     }
 
     async fn get_com_freq(
@@ -2809,5 +2984,72 @@ mod tests {
                 payload: vec![0x41]
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn connect_swd_workflow() {
+        let (backend, id) = build_stlink_v2();
+        let host = Host::from_backend(backend);
+        let st = StLink::open_id(&host, &id).await.unwrap();
+
+        // enter_debug status (no version call)
+        st.ep_in.mock_pipe().push(vec![0x80]);
+        // dp_clear_sticky_errors -> dap_write_register triggers lazy get_version
+        st.ep_in.mock_pipe().push(v2_j37_version_raw().to_vec());
+        st.ep_in.mock_pipe().push(vec![0x80]); // ABORT write status
+        st.ep_in.mock_pipe().push(vec![0x80, 0, 0, 0, 0, 0, 0, 0]); // RDBUFF read
+        // dp_power_up_debug: CTRL/STAT write + read
+        st.ep_in.mock_pipe().push(vec![0x80]);
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x80, 0, 0, 0, 0, 0, 0, 0xF0]); // CDBGPWRUPACK|CSYSPWRUPACK
+        // dp_read_idcode
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x80, 0, 0, 0, 0x77, 0x14, 0xA0, 0x0B]); // DPIDR
+
+        let info = st
+            .connect_swd(SwdConnectOptions {
+                frequency_hz: 0,
+                reset: ResetPolicy::None,
+                ap_scan_count: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(info.dpidr, 0x0BA01477);
+        assert_eq!(
+            info.ctrl_stat & ((1 << 29) | (1 << 31)),
+            (1 << 29) | (1 << 31)
+        );
+        assert!(info.mem_aps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn connect_jtag_scans_idcodes() {
+        let (backend, id) = build_stlink_v2();
+        let host = Host::from_backend(backend);
+        let st = StLink::open_id(&host, &id).await.unwrap();
+
+        st.ep_in.mock_pipe().push(vec![0x80]); // enter_debug status
+        st.ep_in.mock_pipe().push(v2_j37_version_raw().to_vec()); // lazy version
+        st.ep_in.mock_pipe().push(vec![0x80]); // ABORT write status
+        st.ep_in.mock_pipe().push(vec![0x80, 0, 0, 0, 0, 0, 0, 0]); // RDBUFF read
+        st.ep_in.mock_pipe().push(vec![0x80]); // power up CTRL/STAT write
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x80, 0, 0, 0, 0, 0, 0, 0xF0]); // power up CTRL/STAT read
+        // jtag_read_idcodes: 12-byte response
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x80, 0, 0, 0, 0x41, 0xBA, 0x00, 0x41, 0, 0, 0, 0]);
+
+        let info = st
+            .connect_jtag(JtagConnectOptions {
+                frequency_hz: 0,
+                reset: ResetPolicy::None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(info.idcodes, vec![0x4100_BA41]);
     }
 }
