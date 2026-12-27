@@ -64,6 +64,10 @@ enum Command {
         #[arg(long)]
         length: Option<u16>,
     },
+    /// Probe a connected ST-Link and print version/mode/target voltage.
+    StlinkInfo,
+    /// Probe a connected Saleae Logic 8 and print firmware/version info.
+    SaleaeInfo,
 }
 
 fn parse_hex16(s: &str) -> std::result::Result<u16, String> {
@@ -151,6 +155,61 @@ async fn main() -> Result<()> {
             length,
         } => {
             print_control_decode(&name, value, index, length);
+        }
+        Command::StlinkInfo => {
+            let host = Host::new()?;
+            let st = usb_drivers::stlink::StLink::open_first(&host).await?;
+            let ver = st.get_version().await?;
+            let mode = st.current_mode().await?;
+            let mv = st.get_target_voltage_millivolts().await.unwrap_or(0);
+            let idcode = st.read_core_id().await.ok();
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "pid": format!("0x{:04x}", st.pid()),
+                        "version": { "stlink": ver.stlink, "jtag": ver.jtag, "swim": ver.swim },
+                        "mode": format!("{mode:?}"),
+                        "target_mv": mv,
+                        "core_id": idcode.map(|v| format!("0x{v:08x}")),
+                    })
+                );
+            } else {
+                println!("ST-Link PID: 0x{:04x}", st.pid());
+                println!(
+                    "Version: stlink={} jtag={} swim={}",
+                    ver.stlink, ver.jtag, ver.swim
+                );
+                println!("Mode: {mode:?}");
+                println!("Target voltage: {mv} mV");
+                if let Some(id) = idcode {
+                    println!("Core ID: 0x{id:08x}");
+                }
+            }
+        }
+        Command::SaleaeInfo => {
+            let host = Host::new()?;
+            let logic = usb_drivers::saleae::Logic::open_first(&host).await?;
+            let fw = logic.get_firmware_version().await.ok();
+            let revid = logic.get_revid().await.ok();
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "model": format!("{:?}", logic.model()),
+                        "firmware": fw.map(|v| format!("{}.{}", v.major, v.minor)),
+                        "revid": revid,
+                    })
+                );
+            } else {
+                println!("Saleae model: {:?}", logic.model());
+                if let Some(v) = fw {
+                    println!("Firmware: {}.{}", v.major, v.minor);
+                }
+                if let Some(r) = revid {
+                    println!("REVID: 0x{r:02x}");
+                }
+            }
         }
     }
     Ok(())

@@ -394,6 +394,8 @@ usb-cli tree [--vid <hex>] [--pid <hex>] [--json]
 usb-cli watch [--vid <hex>] [--pid <hex>]
 usb-cli tui
 usb-cli decode-control <name> [--value <hex>] [--index <hex>] [--length <n>]
+usb-cli stlink-info [--json]
+usb-cli saleae-info [--json]
 ```
 
 Example output:

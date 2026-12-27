@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 usb-core = { workspace = true, features = ["backend-nusb", "rt-tokio"] }
+usb-drivers = { workspace = true, features = ["stlink", "saleae", "ch34x", "ftdi"] }
 clap.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
