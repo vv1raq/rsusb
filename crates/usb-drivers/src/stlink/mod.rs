@@ -83,6 +83,7 @@ const DEBUG_APIV2_READ_IDCODES: u8 = 0x31;
 const DEBUG_APIV2_RESETSYS: u8 = 0x32;
 const DEBUG_APIV2_WRITEDEBUGREG: u8 = 0x35;
 const DEBUG_APIV2_READDEBUGREG: u8 = 0x36;
+const DEBUG_APIV2_DRIVE_NRST: u8 = 0x3C;
 const DEBUG_APIV2_GETLASTRWSTATUS: u8 = 0x3B;
 const DEBUG_APIV2_GETLASTRWSTATUS2: u8 = 0x3E;
 const DEBUG_APIV2_START_TRACE_RX: u8 = 0x40;
@@ -592,6 +593,12 @@ impl JtagChain {
 pub enum TargetProfile {
     /// ARM Cortex-M (DHCSR/AIRCR based).
     CortexM,
+    /// ARM Cortex-A (best-effort; halt uses debug reg where available).
+    CortexA,
+    /// ARM Cortex-R (best-effort).
+    CortexR,
+    /// RISC-V (best-effort; probe reset/halt only).
+    RiscV,
     /// Generic ARM core (best-effort halt/reset via debug registers).
     GenericArm,
     /// Generic target (only probe reset/enter-debug actions).
@@ -1723,6 +1730,18 @@ impl<B: Backend> StLink<B> {
             .await
     }
 
+    /// Drive NRST via ST-Link (`DEBUG_APIV2_DRIVE_NRST`).
+    ///
+    /// `assert_nrst=true` asserts reset (low), `false` deasserts (high).
+    pub async fn drive_nrst(&self, assert_nrst: bool) -> std::result::Result<(), StLinkError> {
+        let mut cmd = [0u8; 16];
+        cmd[0] = CMD_DEBUG_COMMAND;
+        cmd[1] = DEBUG_APIV2_DRIVE_NRST;
+        cmd[2] = u8::from(assert_nrst);
+        self.write_cmd(&cmd).await?;
+        self.read_status().await
+    }
+
     /// Apply a target reset/halt policy.
     pub async fn apply_reset_policy(
         &self,
@@ -1826,6 +1845,7 @@ impl<B: Backend> StLink<B> {
                     ResetPolicy::HardwareThenHalt => {
                         self.reset_target().await?;
                         if seq.halt_after_reset {
+                            // Best-effort: target may need time after NRST.
                             self.halt().await?;
                         }
                         return Ok(());
@@ -1836,11 +1856,33 @@ impl<B: Backend> StLink<B> {
                 }
                 Ok(())
             }
-            TargetProfile::GenericArm | TargetProfile::Generic => {
+            TargetProfile::CortexA | TargetProfile::CortexR | TargetProfile::GenericArm => {
+                match seq.reset {
+                    ResetPolicy::None => {}
+                    ResetPolicy::Software => {
+                        // No universal software reset register; use probe reset.
+                        self.reset_target().await?;
+                    }
+                    ResetPolicy::Hardware => self.reset_target().await?,
+                    ResetPolicy::Halt => {
+                        let _ = self.halt().await;
+                    }
+                    ResetPolicy::HardwareThenHalt => {
+                        self.reset_target().await?;
+                        if seq.halt_after_reset {
+                            let _ = self.halt().await;
+                        }
+                        return Ok(());
+                    }
+                }
+                if seq.halt_after_reset {
+                    let _ = self.halt().await;
+                }
+                Ok(())
+            }
+            TargetProfile::RiscV | TargetProfile::Generic => {
                 self.apply_reset_policy(seq.reset).await?;
                 if seq.halt_after_reset {
-                    // Best-effort: halt works for Cortex-M style cores; other cores
-                    // may reject this debug register access.
                     let _ = self.halt().await;
                 }
                 Ok(())

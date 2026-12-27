@@ -1,10 +1,19 @@
 [package]
-name = "usb-cli"
-description = "Cross-platform lsusb/usbmon-style CLI for usb-core"
+name = "rsusb-cli"
+description = "Cross-platform lsusb/usbmon-style CLI, control decoder, and TUI for rsusb"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "hardware-support"]
+
+[[bin]]
+name = "usb-cli"
+path = "src/main.rs"
 
 [dependencies]
 usb-core = { workspace = true, features = ["backend-nusb", "rt-tokio"] }

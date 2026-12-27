@@ -1,10 +1,22 @@
 [package]
-name = "usb-drivers"
-description = "Ready-made USB device drivers built on usb-core"
+name = "rsusb-drivers"
+description = "Ready-made async USB device drivers (CH34x, FTDI, ST-Link, Saleae Logic) built on rsusb-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "usb_drivers"
+path = "src/lib.rs"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["ftdi", "ch34x", "stlink", "saleae"]

@@ -7,10 +7,15 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
 version = "0.1.0"
+repository = "https://github.com/vv1raq/rsusb"
+homepage = "https://github.com/vv1raq/rsusb"
+readme = "README.md"
+keywords = ["usb", "async", "hardware", "embedded", "driver"]
+categories = ["hardware-support", "asynchronous"]
 
 [workspace.dependencies]
-usb-core = { path = "crates/usb-core" }
-usb-drivers = { path = "crates/usb-drivers" }
+usb-core = { package = "rsusb-core", path = "crates/usb-core", version = "0.1.0" }
+usb-drivers = { package = "rsusb-drivers", path = "crates/usb-drivers", version = "0.1.0" }
 nusb = "0.2"
 rusb = "0.9"
 libc = "0.2"
