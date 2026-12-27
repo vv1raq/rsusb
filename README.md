@@ -142,6 +142,47 @@ Flow:
 
 Error handling: USB errors are mapped to `Ch34xError` (`Usb` / `UnsupportedBaud` / `InitHandshake`), preserving disconnect/cancel semantics.
 
+## FTDI driver
+
+See [`crates/usb-drivers/src/ftdi/mod.rs`](crates/usb-drivers/src/ftdi/mod.rs).
+
+Supported flow (UART/MPSSE):
+1. `Host::enumerate()` / filter by FTDI VID `0x0403` (optionally PID).
+2. `open_first()` / `open_first_with_pid()` / `open_id()` selects a port (`A`-`D`) and claims the matching interface.
+3. Driver detects chip type (`FT232R/BM`, `FT2232D/H`, `FT4232H`, `FT232H`, `FT-X`) from USB descriptors to pick baud/MPSSE clocks.
+4. Bulk endpoints are discovered from descriptors (fallback to FTDI convention).
+5. UART mode: `configure_uart()` / `set_baud()`, modem control (`set_dtr`/`set_rts`), flow control, latency timer, purge/reset.
+6. Bulk I/O: `read()` strips FTDI's 2-byte modem/line status prefix per packet; `read_with_status()` exposes parsed status.
+7. MPSSE mode (supported chips): `configure_mpsse()` + `mpsse_command()`/`mpsse_read()` + `sync_mpsse()`.
+
+```rust
+use usb_core::Host;
+use usb_drivers::ftdi::{FtdiPort, MpsseConfig, Port, UartConfig};
+
+# async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+let host = Host::new()?;
+let mut port = FtdiPort::open_first(&host, Port::A).await?; // FT232H/FT2232H/FT4232H port A
+
+port.configure_uart(UartConfig {
+    baud: 115_200,
+    ..Default::default()
+}).await?;
+port.set_dtr(true).await?;
+port.write_all(b"ping").await?;
+
+let mut buf = [0u8; 64];
+let (n, modem, line) = port.read_with_status(&mut buf).await?; // status bytes stripped
+let _ = (n, modem.cts, line.thre);
+
+// Switch to MPSSE (H-series / FT2232D).
+port.configure_mpsse(MpsseConfig {
+    clock_hz: 1_000_000,
+    ..Default::default()
+}).await?;
+port.mpsse_command(&[0x80, 0x08, 0x0B]).await?; // example: set ADBUS low
+# Ok(()) }
+```
+
 ## CLI commands
 
 ```text
@@ -198,7 +239,7 @@ Standard GET_DESCRIPTOR (device)
 | 2. nusb backend | enumerate/open/control/bulk/interrupt/hotplug mapping, cancellation | L | Platform quirks (WinUSB, macOS permissions), string descriptors |
 | 3. Hotplug robustness | disconnect race tests, in-flight cancel on remove, id stability | M | Needs real-device soak tests |
 | 4. CH340 driver | handshake, baud/LCR encoding variants, read/write API, example | M | Baud formula differs by CH340G/N/K/E |
-| 5. FTDI driver | UART + MPSSE sync, bitbang, multi-port FT2232/4232 | M/L | Chip-type baud base differences |
+| 5. FTDI driver | UART + MPSSE, modem/flow/latency control, status-byte stripping, multi-port FT2232/4232 (mock-tested) | M/L | Chip-type baud base differences handled (H-series + legacy) |
 | 6. ST-Link | V2/V3 endpoint selection, SWD enter/readreg, status parsing | L | Protocol versions/firmware quirks |
 | 7. Saleae | Logic8 capture start/read, Logic16 FPGA/command path | L | Logic16 needs bitstream handling |
 | 8. CLI/TUI | list/tree/watch/json, control decode, TUI polish | S/M | Scriptable first |
