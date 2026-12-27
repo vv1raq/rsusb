@@ -50,14 +50,22 @@ fn map_transfer_error(e: TransferError, endpoint: u8) -> UsbError {
 fn map_nusb_error(e: nusb::Error) -> UsbError {
     let msg = e.to_string();
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("access") || lower.contains("permission") || lower.contains("denied") {
+    if lower.contains("access")
+        || lower.contains("permission")
+        || lower.contains("denied")
+        || lower.contains("not authorized")
+    {
         UsbError::Access
-    } else if lower.contains("busy") || lower.contains("claim") {
+    } else if lower.contains("busy") || lower.contains("claim") || lower.contains("in use") {
         UsbError::Busy(0)
-    } else if lower.contains("disconnect") {
+    } else if lower.contains("disconnect") || lower.contains("no such device") {
         UsbError::Disconnected
     } else if lower.contains("not found") || lower.contains("no device") {
         UsbError::NotFound("nusb device not found")
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        UsbError::Timeout(Duration::from_secs(0))
+    } else if lower.contains("stall") || lower.contains("pipe") {
+        UsbError::Protocol(msg)
     } else {
         UsbError::Backend(msg)
     }
