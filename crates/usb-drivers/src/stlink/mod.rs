@@ -324,7 +324,7 @@ fn status_result(status: u16) -> std::result::Result<(), StLinkError> {
     }
 }
 
-/// SWD DP register addresses (A[3:2] in low bits of the byte address used by ST-Link).
+/// SWD DP register addresses (`A[3:2]` in low bits of the byte address used by ST-Link).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum DpReg {
