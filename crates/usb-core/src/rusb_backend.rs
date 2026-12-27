@@ -200,7 +200,7 @@ fn build_descriptors(
         configs.push(ConfigDescriptor {
             configuration_value: cfg.number(),
             attributes: 0x80, // rusb 0.9 doesn't expose bmAttributes directly; safe default.
-            max_power_ma: u16::from(cfg.max_power()) * 2,
+            max_power_ma: cfg.max_power() * 2,
             interfaces,
         });
     }
@@ -439,16 +439,18 @@ fn fail_transfer(state_ptr: *mut TransferState, slot: &TransferSlot, err: UsbErr
     }
 }
 
+type RusbTransferHandle = (
+    tokio::sync::oneshot::Receiver<(Vec<u8>, Result<usize>)>,
+    RusbCancelToken,
+);
+
 fn submit_async_transfer(
     dev: &Arc<RusbDeviceInner>,
     endpoint: u8,
     transfer_type: u8,
     mut buf: Vec<u8>,
     timeout: Duration,
-) -> (
-    tokio::sync::oneshot::Receiver<(Vec<u8>, Result<usize>)>,
-    RusbCancelToken,
-) {
+) -> RusbTransferHandle {
     let (tx, rx) = tokio::sync::oneshot::channel();
 
     if dev.disconnected.load(Ordering::Acquire) {
@@ -485,7 +487,7 @@ fn submit_async_transfer(
         slot: slot.clone(),
         _dev: dev.clone(),
     });
-    let state_ptr = Box::into_raw(state) as *mut TransferState;
+    let state_ptr = Box::into_raw(state);
 
     let dev_handle = {
         let g = match dev.handle.lock() {
