@@ -1042,6 +1042,68 @@ impl InterfaceHandle for RusbInterfaceHandle {
         .map_err(|e| UsbError::Backend(format!("set_alt_setting task join: {e}")))?
     }
 
+    async fn detach_kernel_driver(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            inner.dev.with_handle(|h| {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    match h.detach_kernel_driver(inner.number) {
+                        Ok(()) | Err(rusb::Error::NotFound) => Ok(()),
+                        Err(rusb::Error::NoDevice) => {
+                            inner.dev.disconnected.store(true, Ordering::Release);
+                            Err(UsbError::Disconnected)
+                        }
+                        Err(rusb::Error::NotSupported) => {
+                            Err(UsbError::Unsupported("detach_kernel_driver not supported"))
+                        }
+                        Err(e) => Err(map_rusb_err(e)),
+                    }
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    let _ = h;
+                    Err(UsbError::Unsupported(
+                        "detach_kernel_driver not supported on this platform",
+                    ))
+                }
+            })
+        })
+        .await
+        .map_err(|e| UsbError::Backend(format!("detach_kernel_driver task join: {e}")))?
+    }
+
+    async fn attach_kernel_driver(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            inner.dev.with_handle(|h| {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    match h.attach_kernel_driver(inner.number) {
+                        Ok(()) | Err(rusb::Error::NotFound) => Ok(()),
+                        Err(rusb::Error::NoDevice) => {
+                            inner.dev.disconnected.store(true, Ordering::Release);
+                            Err(UsbError::Disconnected)
+                        }
+                        Err(rusb::Error::NotSupported) => {
+                            Err(UsbError::Unsupported("attach_kernel_driver not supported"))
+                        }
+                        Err(e) => Err(map_rusb_err(e)),
+                    }
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    let _ = h;
+                    Err(UsbError::Unsupported(
+                        "attach_kernel_driver not supported on this platform",
+                    ))
+                }
+            })
+        })
+        .await
+        .map_err(|e| UsbError::Backend(format!("attach_kernel_driver task join: {e}")))?
+    }
+
     fn release(&self) {
         if self.inner.claimed.swap(false, Ordering::AcqRel) {
             if let Ok(g) = self.inner.dev.handle.lock() {

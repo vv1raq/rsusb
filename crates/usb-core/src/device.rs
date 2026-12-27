@@ -158,6 +158,15 @@ impl<B: Backend> UsbDevice<B, state::Active> {
         self.state.configuration
     }
 
+    /// Active configuration descriptor, if present in the cached snapshot.
+    pub fn active_config_descriptor(&self) -> Result<&ConfigDescriptor> {
+        self.info()
+            .configs
+            .iter()
+            .find(|c| c.configuration_value == self.state.configuration)
+            .ok_or(UsbError::NoConfiguration(self.state.configuration))
+    }
+
     /// Device info snapshot.
     pub fn info(&self) -> &DeviceInfo {
         self.handle.info()

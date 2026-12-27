@@ -171,6 +171,16 @@ impl<B: Backend, const N: u8> Interface<B, state::Claimed, N> {
     ) -> Result<()> {
         self.handle.clear_halt(ep.address().raw()).await
     }
+
+    /// Detach kernel driver from this interface (platform-specific).
+    pub async fn detach_kernel_driver(&self) -> Result<()> {
+        self.handle.detach_kernel_driver().await
+    }
+
+    /// Attach kernel driver to this interface (platform-specific).
+    pub async fn attach_kernel_driver(&self) -> Result<()> {
+        self.handle.attach_kernel_driver().await
+    }
 }
 
 impl<B: Backend, S, const N: u8> Drop for Interface<B, S, N> {

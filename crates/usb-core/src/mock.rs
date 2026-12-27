@@ -554,6 +554,36 @@ impl InterfaceHandle for MockInterfaceHandle {
         Ok(())
     }
 
+    async fn detach_kernel_driver(&self) -> Result<()> {
+        if self
+            .device
+            .lock()
+            .expect("mock mutex poisoned")
+            .shared
+            .is_disconnected()
+        {
+            return Err(UsbError::Disconnected);
+        }
+        Err(UsbError::Unsupported(
+            "detach_kernel_driver not supported by mock backend",
+        ))
+    }
+
+    async fn attach_kernel_driver(&self) -> Result<()> {
+        if self
+            .device
+            .lock()
+            .expect("mock mutex poisoned")
+            .shared
+            .is_disconnected()
+        {
+            return Err(UsbError::Disconnected);
+        }
+        Err(UsbError::Unsupported(
+            "attach_kernel_driver not supported by mock backend",
+        ))
+    }
+
     fn release(&self) {}
 }
 

@@ -131,6 +131,11 @@ pub trait InterfaceHandle: Send + Sync + 'static {
     /// Select alternate setting.
     fn set_alt_setting(&self, alt: u8) -> impl Future<Output = Result<()>> + Send;
 
+    /// Detach kernel driver from this interface (platform-specific).
+    fn detach_kernel_driver(&self) -> impl Future<Output = Result<()>> + Send;
+    /// Attach kernel driver to this interface (platform-specific).
+    fn attach_kernel_driver(&self) -> impl Future<Output = Result<()>> + Send;
+
     /// Release/close the interface. Called by drop glue.
     fn release(&self);
 }

@@ -589,6 +589,7 @@ impl DeviceHandle for NusbDeviceHandle {
         drop(map);
         Ok(NusbInterfaceHandle {
             inner: Arc::new(NusbInterfaceInner {
+                dev: self.inner.clone(),
                 claim: slot,
                 number: interface,
                 alt_setting: StdMutex::new(alt_setting),
@@ -694,6 +695,7 @@ impl DeviceHandle for NusbDeviceHandle {
 }
 
 struct NusbInterfaceInner {
+    dev: Arc<NusbDeviceInner>,
     claim: Arc<StdMutex<ClaimedInterface>>,
     number: u8,
     alt_setting: StdMutex<u8>,
@@ -886,6 +888,48 @@ impl InterfaceHandle for NusbInterfaceHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = alt;
         Ok(())
+    }
+
+    async fn detach_kernel_driver(&self) -> Result<()> {
+        if self.inner.disconnected.load(Ordering::Acquire) {
+            return Err(UsbError::Disconnected);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .dev
+                .dev
+                .detach_kernel_driver(self.inner.number)
+                .map_err(map_nusb_error)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self;
+            Err(UsbError::Unsupported(
+                "detach_kernel_driver is only supported on Linux",
+            ))
+        }
+    }
+
+    async fn attach_kernel_driver(&self) -> Result<()> {
+        if self.inner.disconnected.load(Ordering::Acquire) {
+            return Err(UsbError::Disconnected);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .dev
+                .dev
+                .attach_kernel_driver(self.inner.number)
+                .map_err(map_nusb_error)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self;
+            Err(UsbError::Unsupported(
+                "attach_kernel_driver is only supported on Linux",
+            ))
+        }
     }
 
     fn release(&self) {
