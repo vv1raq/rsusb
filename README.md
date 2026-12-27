@@ -26,7 +26,7 @@ rsusb/
 | Crate | Responsibility | Key deps |
 |---|---|---|
 | `usb-core` | Backend abstraction, typestate device/interface/endpoint, control builder, hotplug, iso buffers, errors | `nusb` (opt), `rusb` (opt), `tokio`/`smol` (opt), `futures-core`, `thiserror`, `bytes` |
-| `usb-drivers` | FTDI, CH34x (CH340/341/342/343), ST-Link, Saleae Logic (FX2/fx2lafw) drivers | `usb-core` |
+| `usb-drivers` | FTDI, CH34x (CH340/341/342/343), ST-Link, Saleae Logic/Logic16/Logic Pro drivers | `usb-core` |
 | `usb-cli` | `list`/`tree`/`watch`/`decode-control`/`tui` | `clap`, `ratatui`, `crossterm`, `usb-core` |
 
 ### Feature flags (`usb-core`)
@@ -253,7 +253,94 @@ logic.stop();
 ```
 
 Notes:
-- Logic 16 / Logic Pro devices use different protocols (including FPGA bitstream flows) and are not handled by this driver.
+- Logic 16 / Logic Pro devices use different protocols and are implemented by separate drivers (`saleae::logic16`, `saleae::logic_pro`).
+
+## Saleae Logic 16 driver
+
+See [`crates/usb-drivers/src/saleae/logic16.rs`](crates/usb-drivers/src/saleae/logic16.rs).
+
+Production-ready driver for configured **Saleae Logic 16** devices (`VID 0x21A9`, `PID 0x1001`, FX2 + FPGA) using the open `saleae-logic16` protocol.
+
+Features:
+- Open by first device / `DeviceId` / serial
+- EP1 command channel with the Logic 16 encrypt/decrypt transport cipher
+- EEPROM read, REVID, FPGA register read/write, bootloader return
+- FPGA variant detection (original old/new bitstream, MCUPRO preloaded FPGA)
+- FPGA bitstream upload/init + FPGA priming/LED setup (bitstream bytes supplied by caller)
+- Acquisition setup with validated sample rate (100/160 MHz clock divisors) and channel mask
+- Start/abort/status control, overflow detection
+- Raw sample capture (`read_samples` / `read_samples_timeout` / `read_exact` / `stop`)
+- `SampleDecoder` for interleaved 16-channel `u16` stream decoding
+
+```rust
+use usb_core::Host;
+use usb_drivers::saleae::logic16::{Logic16, Logic16Config, VoltageRange};
+
+# async fn demo(bitstream_18v: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+let host = Host::new()?;
+let mut logic = Logic16::open_first(&host).await?;
+logic.set_timeout(std::time::Duration::from_secs(2));
+logic.initialize(VoltageRange::V18To33V, Some(bitstream_18v)).await?;
+
+logic.setup_acquisition(Logic16Config {
+    sample_rate_hz: 24_000_000,
+    channels: 0x0003,
+    voltage: VoltageRange::V18To33V,
+}).await?;
+logic.start_acquisition().await?;
+
+let mut raw = [0u8; 4096];
+let n = logic.read_samples(&mut raw).await?;
+println!("read {} raw bytes", n);
+logic.stop();
+# Ok(()) }
+```
+
+Notes:
+- Requires a configured Logic 16 FX2 device. FX2 firmware and FPGA bitstream files are external resources and are not bundled.
+
+## Saleae Logic Pro 16 driver
+
+See [`crates/usb-drivers/src/saleae/logic_pro.rs`](crates/usb-drivers/src/saleae/logic_pro.rs).
+
+Production-ready driver for **Saleae Logic Pro 16** (`VID 0x21A9`, `PID 0x1006`, FX3 + FPGA) using the open `saleae-logic-pro` protocol.
+
+Features:
+- FX3 firmware image loader (`upload_fx3_firmware`) for bootloader-mode devices
+- Open by first device / `DeviceId` / serial
+- EP1 LFSR-encrypted command transport (stateful cipher)
+- Device init: reseed, firmware version, EEPROM serial/magic, ADC init, temperature read
+- FPGA bitstream upload/check (bitstream bytes supplied by caller)
+- I2C crypto/authentication flow (wake/read/write/random/nonce/sign) to derive capture cipher state
+- Capture configuration (supported digital rates: 1/2/2.5/10/25/50 MHz, channel mask)
+- Start/stop with status check, raw sample reads/cancel
+- `SampleDecoder` for 32-sample-per-word 16-channel stream decoding
+
+```rust
+use usb_core::Host;
+use usb_drivers::saleae::logic_pro::{LogicPro, LogicProConfig};
+
+# async fn demo(fpga_bitstream: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+let host = Host::new()?;
+let mut logic = LogicPro::open_first(&host).await?;
+logic.set_timeout(std::time::Duration::from_secs(2));
+logic.initialize(Some(fpga_bitstream)).await?;
+logic.prepare(LogicProConfig {
+    sample_rate_hz: 10_000_000,
+    channels: 0x0003,
+}).await?;
+logic.start().await?;
+
+let mut raw = [0u8; 4096];
+let n = logic.read_samples(&mut raw).await?;
+println!("read {} raw bytes", n);
+logic.stop().await?;
+# Ok(()) }
+```
+
+Notes:
+- FX3 firmware / FPGA bitstream files are external resources and are not bundled.
+- Digital capture is implemented; analog channel configuration is out of scope.
 
 ## ST-Link driver
 
@@ -355,7 +442,7 @@ Standard GET_DESCRIPTOR (device)
 | 4. CH340 driver | handshake, baud/LCR encoding variants, read/write API, example | M | Baud formula differs by CH340G/N/K/E |
 | 5. FTDI driver | UART + MPSSE, modem/flow/latency control, status-byte stripping, multi-port FT2232/4232 (mock-tested) | M/L | Chip-type baud base differences handled (H-series + legacy) |
 | 6. ST-Link | V2/V2-1/V3 USB transport, mode/voltage/version, SWD/JTAG enter, DP/AP reg + 32-bit mem access (mock-tested) | L | Core command transport done; no SWO/bulk-mem/flash yet |
-| 7. Saleae | Logic 8 (FX2/fx2lafw) capture/config/status, autodetect endpoint, mock-tested | M/L | Logic 16/Pro use different protocol (not implemented) |
+| 7. Saleae | Logic 8 (FX2/fx2lafw) + Logic 16 + Logic Pro 16 drivers (capture/config/status, endpoint autodetect, mock-tested) | M/L | FPGA/FX3 firmware images are supplied by caller (not bundled) |
 | 8. CLI/TUI | list/tree/watch/json, control decode, TUI polish | S/M | Scriptable first |
 | 9. Isochronous | nusb/platform iso queues, buffer ring, missed-packet policy | L | Most platform-specific part |
 | 10. CI/docs/release | clippy/fmt/doc tests, examples, semver policy | S | Doc warnings as errors |

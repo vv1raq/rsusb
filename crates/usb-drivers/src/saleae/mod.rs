@@ -15,10 +15,14 @@
 //! reading. For 8-channel mode each byte is one sample (bit = channel).
 //!
 //! ## Notes
-//! - This is intentionally **not** a Logic 16 / Logic Pro driver. Those devices
-//!   use different protocols and (for some models) FPGA bitstream loading.
+//! - This module's [`Logic`] driver targets 8-channel FX2/fx2lafw devices.
+//!   Logic 16 and Logic Pro 16 use different protocols and are implemented in
+//!   [`logic16`] and [`logic_pro`].
 //! - Stock Saleae firmware may differ from open fx2lafw firmware; this driver
 //!   implements the documented open protocol used by fx2lafw-compatible devices.
+
+pub mod logic16;
+pub mod logic_pro;
 
 use core::time::Duration;
 use usb_core::backend::Backend;
@@ -33,7 +37,7 @@ use usb_core::{Host, Result, UsbError};
 pub const VID_SALEAE: u16 = 0x0925;
 /// Original Saleae Logic / Logic 8 PID (FX2-based).
 pub const PID_LOGIC_8: u16 = 0x3881;
-/// Logic 16 PID (not supported by this driver).
+/// Legacy Logic 16 PID (requires FX2 firmware; see [`logic16`]).
 pub const PID_LOGIC_16: u16 = 0x3883;
 
 const CMD_GET_FW_VERSION: u8 = 0xB0;
@@ -54,7 +58,7 @@ const MAX_16BIT_SAMPLE_RATE_HZ: u32 = 12_000_000;
 pub enum SaleaeModel {
     /// Original Saleae Logic / Logic 8 (8 channels, fx2lafw protocol).
     Logic8,
-    /// Logic 16 (different protocol, not supported).
+    /// Logic 16 (uses [`logic16`], not the 8-channel [`Logic`] driver).
     Logic16,
     /// Unknown Saleae PID.
     Unknown(u16),

@@ -998,13 +998,15 @@ impl<B: Backend> StLink<B> {
         ap: u8,
         ap_bank: u8,
     ) -> std::result::Result<(), StLinkError> {
-        let s = self.swd.lock().expect("stlink mutex poisoned");
-        let mut select = s.dp_select;
-        // APSEL[31:24], APBANKSEL[7:4], DPBANKSEL[3:0] preserved as 0 for MEM-AP access.
-        select &= 0x0000_000F; // keep DP bank bits only
-        select |= (ap as u32) << 24;
-        select |= ((ap_bank as u32) & 0xF) << 4;
-        drop(s);
+        let select = {
+            let s = self.swd.lock().expect("stlink mutex poisoned");
+            let mut select = s.dp_select;
+            // APSEL[31:24], APBANKSEL[7:4], DPBANKSEL[3:0] preserved as 0 for MEM-AP access.
+            select &= 0x0000_000F; // keep DP bank bits only
+            select |= (ap as u32) << 24;
+            select |= ((ap_bank as u32) & 0xF) << 4;
+            select
+        };
         self.dp_write(DpReg::Select, select).await
     }
 
@@ -1378,9 +1380,7 @@ impl<B: Backend> StLink<B> {
         cmd[1] = cmd_id;
         cmd[2..6].copy_from_slice(&addr.to_le_bytes());
         cmd[6..8].copy_from_slice(&(len as u16).to_le_bytes());
-        if let Err(e) = self.write_cmd(&cmd).await {
-            return Err(e);
-        }
+        self.write_cmd(&cmd).await?;
 
         // 16-bit command path: try APIV2 first, fallback to legacy 0x2C.
         if matches!(size, AccessSize::HalfWord) {
@@ -1410,7 +1410,8 @@ impl<B: Backend> StLink<B> {
             self.write_cmd(&cmd2).await?;
             let mut data = vec![0u8; len];
             self.read_exact_in(&mut data).await?;
-            return Ok(out.copy_from_slice(&data));
+            out.copy_from_slice(&data);
+            return Ok(());
         }
 
         // 8/32-bit: data follows directly (some 32-bit variants may prefix status for single word; bulk is raw).
