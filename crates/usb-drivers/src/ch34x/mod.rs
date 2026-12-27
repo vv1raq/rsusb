@@ -315,12 +315,12 @@ impl<B: Backend> Ch340<B> {
                 .iter()
                 .find(|i| {
                     i.alt_setting == 0
-                        && i.endpoints.iter().any(|e| {
-                            e.kind == TransferKind::Bulk && e.direction == Dir::In
-                        })
-                        && i.endpoints.iter().any(|e| {
-                            e.kind == TransferKind::Bulk && e.direction == Dir::Out
-                        })
+                        && i.endpoints
+                            .iter()
+                            .any(|e| e.kind == TransferKind::Bulk && e.direction == Dir::In)
+                        && i.endpoints
+                            .iter()
+                            .any(|e| e.kind == TransferKind::Bulk && e.direction == Dir::Out)
                 })
                 .map(|i| i.number)
                 .ok_or(Ch34xError::NoEndpoint)?

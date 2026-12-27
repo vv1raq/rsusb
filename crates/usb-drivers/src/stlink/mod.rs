@@ -1252,11 +1252,8 @@ impl<B: Backend> StLink<B> {
 
     /// Halt the target core by writing `DHCSR` (`C_HALT | C_DEBUGEN`).
     pub async fn halt(&self) -> std::result::Result<(), StLinkError> {
-        self.write_debug_reg(
-            DCB_DHCSR,
-            DHCSR_DBGKEY | DHCSR_C_HALT | DHCSR_C_DEBUGEN,
-        )
-        .await
+        self.write_debug_reg(DCB_DHCSR, DHCSR_DBGKEY | DHCSR_C_HALT | DHCSR_C_DEBUGEN)
+            .await
     }
 
     /// Force debug / halt the core (API v2 `DHCSR` write).
@@ -1348,7 +1345,10 @@ impl<B: Backend> StLink<B> {
         self.read_status().await
     }
 
-    async fn get_com_freq(&self, is_jtag: bool) -> std::result::Result<Vec<(u32, u16)>, StLinkError> {
+    async fn get_com_freq(
+        &self,
+        is_jtag: bool,
+    ) -> std::result::Result<Vec<(u32, u16)>, StLinkError> {
         let mut cmd = [0u8; 16];
         cmd[0] = CMD_DEBUG_COMMAND;
         cmd[1] = DEBUG_APIV3_GET_COM_FREQ;
@@ -1370,7 +1370,11 @@ impl<B: Backend> StLink<B> {
         Ok(map)
     }
 
-    async fn set_com_freq(&self, is_jtag: bool, frequency: u32) -> std::result::Result<(), StLinkError> {
+    async fn set_com_freq(
+        &self,
+        is_jtag: bool,
+        frequency: u32,
+    ) -> std::result::Result<(), StLinkError> {
         let mut cmd = [0u8; 16];
         cmd[0] = CMD_DEBUG_COMMAND;
         cmd[1] = DEBUG_APIV3_SET_COM_FREQ;
@@ -1642,7 +1646,11 @@ impl<B: Backend> StLink<B> {
     }
 
     /// Write a DP register (`WRITE_DAP_REG` with port `0xFFFF`).
-    pub async fn dp_write(&self, reg: DpReg, mut value: u32) -> std::result::Result<(), StLinkError> {
+    pub async fn dp_write(
+        &self,
+        reg: DpReg,
+        mut value: u32,
+    ) -> std::result::Result<(), StLinkError> {
         if matches!(reg, DpReg::CtrlStat) {
             // STLINK clears CORUNDETECT on CTRL/STAT writes (OpenOCD behavior).
             value &= !(1u32 << 2);
@@ -2002,14 +2010,8 @@ impl<B: Backend> StLink<B> {
             let align = addr & 3;
             if align == 0 && chunk >= 4 {
                 let n = ((chunk / 4) * 4).min(MAX_MEM16_32_TRANSFER);
-                self.read_mem_chunk(
-                    &ver,
-                    addr,
-                    &mut out[off..off + n],
-                    AccessSize::Word,
-                    &cfg,
-                )
-                .await?;
+                self.read_mem_chunk(&ver, addr, &mut out[off..off + n], AccessSize::Word, &cfg)
+                    .await?;
                 addr = addr.wrapping_add(n as u32);
                 off += n;
             } else if align % 2 == 0 && chunk >= 2 && ver.has_mem16() {
@@ -2029,14 +2031,8 @@ impl<B: Backend> StLink<B> {
                 if align != 0 {
                     n = n.min((4 - align) as usize);
                 }
-                self.read_mem_chunk(
-                    &ver,
-                    addr,
-                    &mut out[off..off + n],
-                    AccessSize::Byte,
-                    &cfg,
-                )
-                .await?;
+                self.read_mem_chunk(&ver, addr, &mut out[off..off + n], AccessSize::Byte, &cfg)
+                    .await?;
                 addr = addr.wrapping_add(n as u32);
                 off += n;
             }
@@ -2065,26 +2061,14 @@ impl<B: Backend> StLink<B> {
             let align = addr & 3;
             if align == 0 && chunk >= 4 {
                 let n = ((chunk / 4) * 4).min(MAX_MEM16_32_TRANSFER);
-                self.write_mem_chunk(
-                    &ver,
-                    addr,
-                    &data[off..off + n],
-                    AccessSize::Word,
-                    &cfg,
-                )
-                .await?;
+                self.write_mem_chunk(&ver, addr, &data[off..off + n], AccessSize::Word, &cfg)
+                    .await?;
                 addr = addr.wrapping_add(n as u32);
                 off += n;
             } else if align % 2 == 0 && chunk >= 2 && ver.has_mem16() {
                 let n = ((chunk / 2) * 2).min(MAX_MEM16_32_TRANSFER);
-                self.write_mem_chunk(
-                    &ver,
-                    addr,
-                    &data[off..off + n],
-                    AccessSize::HalfWord,
-                    &cfg,
-                )
-                .await?;
+                self.write_mem_chunk(&ver, addr, &data[off..off + n], AccessSize::HalfWord, &cfg)
+                    .await?;
                 addr = addr.wrapping_add(n as u32);
                 off += n;
             } else {
@@ -2092,14 +2076,8 @@ impl<B: Backend> StLink<B> {
                 if align != 0 {
                     n = n.min((4 - align) as usize);
                 }
-                self.write_mem_chunk(
-                    &ver,
-                    addr,
-                    &data[off..off + n],
-                    AccessSize::Byte,
-                    &cfg,
-                )
-                .await?;
+                self.write_mem_chunk(&ver, addr, &data[off..off + n], AccessSize::Byte, &cfg)
+                    .await?;
                 addr = addr.wrapping_add(n as u32);
                 off += n;
             }
@@ -2347,7 +2325,9 @@ mod tests {
         let st = StLink::open_id(&host, &id).await.unwrap();
 
         // V3 legacy response: V=3, x=0, y=0
-        st.ep_in.mock_pipe().push(vec![0x30, 0x00, 0x83, 0x04, 0x4E, 0x37]);
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x30, 0x00, 0x83, 0x04, 0x4E, 0x37]);
         // Extended: [stlink, swim, jtag, msd, bridge, ?, ?, ?, vid_le, pid_le]
         st.ep_in
             .mock_pipe()
@@ -2431,7 +2411,9 @@ mod tests {
         // data phase
         st.ep_in.mock_pipe().push(vec![0x78, 0x56, 0x34, 0x12]);
         // rw status2: 12 bytes, status at 0
-        st.ep_in.mock_pipe().push(vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
         let v = st.read_mem32(0x2000_0000).await.unwrap();
         assert_eq!(v, 0x1234_5678);
@@ -2452,7 +2434,9 @@ mod tests {
         let st = StLink::open_id(&host, &id).await.unwrap();
 
         st.ep_in.mock_pipe().push(v2_j37_version_raw().to_vec());
-        st.ep_in.mock_pipe().push(vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         st.write_mem32(0x2000_0010, 0xDEAD_BEEF).await.unwrap();
 
         let out = st.ep_out.mock_pipe().writes();
@@ -2471,11 +2455,20 @@ mod tests {
 
         st.ep_in.mock_pipe().push(v2_j37_version_raw().to_vec());
         st.ep_in.mock_pipe().push(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        st.ep_in.mock_pipe().push(vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         let mut out = [0u8; 8];
-        st.read_mem_bulk(0x2000_0000, &mut out, MemAccessConfig { chunk_bytes: 1024, ..Default::default() })
-            .await
-            .unwrap();
+        st.read_mem_bulk(
+            0x2000_0000,
+            &mut out,
+            MemAccessConfig {
+                chunk_bytes: 1024,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8]);
         let writes = st.ep_out.mock_pipe().writes();
         assert_eq!(writes[1][1], DEBUG_READMEM_32BIT);
@@ -2491,11 +2484,20 @@ mod tests {
         let st = StLink::open_id(&host, &id).await.unwrap();
 
         st.ep_in.mock_pipe().push(v2_j37_version_raw().to_vec());
-        st.ep_in.mock_pipe().push(vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         let data = [0x10u8, 0x20, 0x30, 0x40];
-        st.write_mem_bulk(0x0800_0000, &data, MemAccessConfig { chunk_bytes: 1024, ..Default::default() })
-            .await
-            .unwrap();
+        st.write_mem_bulk(
+            0x0800_0000,
+            &data,
+            MemAccessConfig {
+                chunk_bytes: 1024,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let writes = st.ep_out.mock_pipe().writes();
         assert_eq!(writes[1][1], DEBUG_WRITEMEM_32BIT);
         assert_eq!(&writes[2], &data);
@@ -2566,18 +2568,36 @@ mod tests {
     fn itm_decoder_decodes_instrumentation_packets() {
         let mut dec = ItmDecoder::default();
         let pkts = dec.push(&[0x09, 0x41]);
-        assert_eq!(pkts, vec![ItmPacket { port: 1, payload: vec![0x41] }]);
+        assert_eq!(
+            pkts,
+            vec![ItmPacket {
+                port: 1,
+                payload: vec![0x41]
+            }]
+        );
         let mut dec2 = ItmDecoder::default();
         assert!(dec2.push(&[0x03, 0x78]).is_empty());
         let pkts2 = dec2.push(&[0x56, 0x34, 0x12]);
-        assert_eq!(pkts2, vec![ItmPacket { port: 0, payload: vec![0x78, 0x56, 0x34, 0x12] }]);
+        assert_eq!(
+            pkts2,
+            vec![ItmPacket {
+                port: 0,
+                payload: vec![0x78, 0x56, 0x34, 0x12]
+            }]
+        );
     }
 
     #[test]
     fn endpoint_layouts() {
         assert_eq!(endpoint_layout_for_pid(PID_STLINK_V2).unwrap().ep_out, 0x02);
-        assert_eq!(endpoint_layout_for_pid(PID_STLINK_V2_1).unwrap().ep_out, 0x01);
-        assert_eq!(endpoint_layout_for_pid(PID_STLINK_V3E).unwrap().ep_trace, Some(0x82));
+        assert_eq!(
+            endpoint_layout_for_pid(PID_STLINK_V2_1).unwrap().ep_out,
+            0x01
+        );
+        assert_eq!(
+            endpoint_layout_for_pid(PID_STLINK_V3E).unwrap().ep_trace,
+            Some(0x82)
+        );
     }
 
     #[tokio::test]
@@ -2593,8 +2613,13 @@ mod tests {
         st.ep_in.mock_pipe().push(vec![0x80]); // TAR
         st.ep_in.mock_pipe().push(vec![0x80]); // DRW
 
-        let cfg = MemAccessConfig { ap: 0, ..Default::default() };
-        st.mem_ap_write_u32(cfg, 0x2000_0004, 0xAABB_CCDD).await.unwrap();
+        let cfg = MemAccessConfig {
+            ap: 0,
+            ..Default::default()
+        };
+        st.mem_ap_write_u32(cfg, 0x2000_0004, 0xAABB_CCDD)
+            .await
+            .unwrap();
         let session = st.swd_session();
         assert_eq!(session.ap, 0);
 
@@ -2604,10 +2629,19 @@ mod tests {
         assert_eq!(writes[1][2], 0);
         assert_eq!(writes[2][1], DEBUG_APIV2_WRITE_DAP_REG);
         assert_eq!(u16::from_le_bytes([writes[2][2], writes[2][3]]), 0x0000); // AP 0
-        assert_eq!(u16::from_le_bytes([writes[2][4], writes[2][5]]), MemApReg::Csw as u16);
-        assert_eq!(u16::from_le_bytes([writes[3][4], writes[3][5]]), MemApReg::Tar as u16);
+        assert_eq!(
+            u16::from_le_bytes([writes[2][4], writes[2][5]]),
+            MemApReg::Csw as u16
+        );
+        assert_eq!(
+            u16::from_le_bytes([writes[3][4], writes[3][5]]),
+            MemApReg::Tar as u16
+        );
         assert_eq!(&writes[3][6..10], &0x2000_0004u32.to_le_bytes());
-        assert_eq!(u16::from_le_bytes([writes[4][4], writes[4][5]]), MemApReg::Drw as u16);
+        assert_eq!(
+            u16::from_le_bytes([writes[4][4], writes[4][5]]),
+            MemApReg::Drw as u16
+        );
         assert_eq!(&writes[4][6..10], &0xAABB_CCDDu32.to_le_bytes());
 
         // Second write should skip CSW rewrite (cache hit) and only write TAR+DRW.
@@ -2616,8 +2650,14 @@ mod tests {
         st.mem_ap_write_u32(cfg, 0x2000_0008, 1).await.unwrap();
         let writes = st.ep_out.mock_pipe().writes();
         assert_eq!(writes.len(), 7);
-        assert_eq!(u16::from_le_bytes([writes[5][4], writes[5][5]]), MemApReg::Tar as u16);
-        assert_eq!(u16::from_le_bytes([writes[6][4], writes[6][5]]), MemApReg::Drw as u16);
+        assert_eq!(
+            u16::from_le_bytes([writes[5][4], writes[5][5]]),
+            MemApReg::Tar as u16
+        );
+        assert_eq!(
+            u16::from_le_bytes([writes[6][4], writes[6][5]]),
+            MemApReg::Drw as u16
+        );
     }
 
     #[tokio::test]
@@ -2626,7 +2666,9 @@ mod tests {
         let host = Host::from_backend(backend);
         let st = StLink::open_id(&host, &id).await.unwrap();
 
-        st.ep_in.mock_pipe().push(vec![0x30, 0x00, 0x83, 0x04, 0x4E, 0x37]);
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x30, 0x00, 0x83, 0x04, 0x4E, 0x37]);
         st.ep_in
             .mock_pipe()
             .push(vec![3, 7, 12, 5, 1, 0, 0, 0, 0x83, 0x04, 0x4E, 0x37]);
@@ -2635,7 +2677,11 @@ mod tests {
         assert!(st.swo_active());
 
         // trace endpoint is the stored ep_trace; push data there
-        st.ep_trace.as_ref().unwrap().mock_pipe().push(vec![0x01, 0x02, 0x03]);
+        st.ep_trace
+            .as_ref()
+            .unwrap()
+            .mock_pipe()
+            .push(vec![0x01, 0x02, 0x03]);
         let mut out = [0u8; 3];
         let n = st.swo_read(&mut out).await.unwrap();
         assert_eq!(n, 3);
@@ -2662,13 +2708,20 @@ mod tests {
         // version
         st.ep_in.mock_pipe().push(v2_j37_version_raw().to_vec());
         // write_mem_bulk: rwstatus2
-        st.ep_in.mock_pipe().push(vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         // read_mem_bulk: data + rwstatus2 (different data)
         st.ep_in.mock_pipe().push(vec![0, 0, 0, 0]);
-        st.ep_in.mock_pipe().push(vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
         let mut prog = FlashProgrammer::new(&mut st);
-        let err = prog.write_and_verify(0x0800_0000, &[1, 2, 3, 4]).await.unwrap_err();
+        let err = prog
+            .write_and_verify(0x0800_0000, &[1, 2, 3, 4])
+            .await
+            .unwrap_err();
         match err {
             SwdError::Fault(msg) => assert_eq!(msg, "verify mismatch"),
             other => panic!("unexpected: {other:?}"),
@@ -2677,7 +2730,12 @@ mod tests {
 
     #[test]
     fn flash_region_erase_range() {
-        let r = FlashRegion { base: 0x0800_0000, size: 64 * 1024, erase_size: 2048, write_size: 4 };
+        let r = FlashRegion {
+            base: 0x0800_0000,
+            size: 64 * 1024,
+            erase_size: 2048,
+            write_size: 4,
+        };
         let (addr, len) = r.erase_range(0x0800_0100, 4).unwrap();
         assert_eq!(addr, 0x0800_0000);
         assert_eq!(len, 2048);

@@ -273,8 +273,7 @@ impl Backend for NusbBackend {
         if let Ok(list) = nusb::list_devices().wait() {
             for d in list {
                 let info = map_device_info(&d);
-                let matched =
-                    filters.is_empty() || filters.iter().any(|f| f.matches(&info));
+                let matched = filters.is_empty() || filters.iter().any(|f| f.matches(&info));
                 known.insert(d.id(), (info.id, matched));
             }
         }
@@ -336,7 +335,10 @@ impl NusbDeviceHandle {
         } else if msg.contains("access") || msg.contains("permission") {
             UsbError::Access
         } else if msg.contains("not found") {
-            UsbError::NoInterface { iface: interface, alt }
+            UsbError::NoInterface {
+                iface: interface,
+                alt,
+            }
         } else {
             map_nusb_error(e)
         }
@@ -657,7 +659,8 @@ impl DeviceHandle for NusbDeviceHandle {
         )))]
         {
             let iface_num = self.control_interface_number(&setup);
-            self.control_out_via_interface(iface_num, req, timeout).await
+            self.control_out_via_interface(iface_num, req, timeout)
+                .await
         }
     }
 }
@@ -896,12 +899,7 @@ struct PipeInner<E> {
 }
 
 impl<E> PipeInner<E> {
-    fn new(
-        endpoint: E,
-        address: u8,
-        disconnected: Arc<AtomicBool>,
-        cancel_fn: fn(&mut E),
-    ) -> Self {
+    fn new(endpoint: E, address: u8, disconnected: Arc<AtomicBool>, cancel_fn: fn(&mut E)) -> Self {
         Self {
             endpoint: StdMutex::new(endpoint),
             address,
@@ -969,9 +967,7 @@ impl<E: Send + Sync + 'static> TransferCancel for NusbCancelToken<E> {
     }
 }
 
-fn lock_endpoint<E>(
-    endpoint: &StdMutex<E>,
-) -> std::sync::MutexGuard<'_, E> {
+fn lock_endpoint<E>(endpoint: &StdMutex<E>) -> std::sync::MutexGuard<'_, E> {
     endpoint.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1281,8 +1277,8 @@ impl HotplugWatch for NusbHotplugWatch {
             match ev {
                 nusb::hotplug::HotplugEvent::Connected(info) => {
                     let runtime = map_device_info(&info);
-                    let matched = self.filters.is_empty()
-                        || self.filters.iter().any(|f| f.matches(&runtime));
+                    let matched =
+                        self.filters.is_empty() || self.filters.iter().any(|f| f.matches(&runtime));
                     self.known.insert(info.id(), (runtime.id.clone(), matched));
                     if matched {
                         return Some(HotplugEvent::Arrived(runtime));

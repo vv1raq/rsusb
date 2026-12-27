@@ -106,7 +106,10 @@ impl MockBackend {
             shared: Arc::new(MockDeviceShared::new()),
         }));
         st.history.insert(id.clone(), info.clone());
-        st.devices.push(MockDeviceEntry { info: info.clone(), runtime });
+        st.devices.push(MockDeviceEntry {
+            info: info.clone(),
+            runtime,
+        });
         let tx = st.hotplug_tx.clone();
         drop(st);
         if let Some(tx) = tx {
@@ -570,7 +573,11 @@ async fn submit_in(
     if buf.is_empty() {
         return (buf, Ok(0));
     }
-    let mut cancel = state.lock().expect("mock mutex poisoned").cancel.subscribe();
+    let mut cancel = state
+        .lock()
+        .expect("mock mutex poisoned")
+        .cancel
+        .subscribe();
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if shared.is_disconnected() {
@@ -831,7 +838,12 @@ fn mark_iso_in_cancelled(buf: &mut IsoInBuffer) {
 impl IsoInPipe for MockIsoInPipe {
     type Cancel = NoopCancel;
     async fn submit(&self, mut buf: IsoInBuffer, timeout: Duration) -> (IsoInBuffer, Result<()>) {
-        let mut cancel = self.state.lock().expect("mock mutex poisoned").cancel.subscribe();
+        let mut cancel = self
+            .state
+            .lock()
+            .expect("mock mutex poisoned")
+            .cancel
+            .subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if self.shared.is_disconnected() {

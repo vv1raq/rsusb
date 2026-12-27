@@ -131,8 +131,8 @@ async fn hotplug_watch_reports_arrived_and_left() {
 
 #[tokio::test]
 async fn hotplug_filtered_watch_ignores_unmatched_left() {
-    use usb_core::backend::HotplugWatch;
     use usb_core::HotplugEvent;
+    use usb_core::backend::HotplugWatch;
 
     let backend = MockBackend::new();
     let host = Host::from_backend(backend.clone());
@@ -190,13 +190,10 @@ async fn mock_disconnect_wakes_pending_read() {
         .unwrap();
     let ep = iface.bulk_in(0x82).unwrap();
     let mut buf = [0u8; 8];
-    let (res, ()) = tokio::join!(
-        ep.read(&mut buf, Duration::from_secs(5)),
-        async {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            backend.remove_device(&id);
-        }
-    );
+    let (res, ()) = tokio::join!(ep.read(&mut buf, Duration::from_secs(5)), async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        backend.remove_device(&id);
+    });
     assert!(matches!(res, Err(usb_core::UsbError::Disconnected)));
 }
 
@@ -226,13 +223,10 @@ async fn mock_timeout_and_cancel_are_not_sticky() {
         .unwrap_err();
     assert!(matches!(err, usb_core::UsbError::Timeout(_)));
 
-    let (res, ()) = tokio::join!(
-        ep_in.read(&mut buf, Duration::from_secs(5)),
-        async {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            ep_in.cancel();
-        }
-    );
+    let (res, ()) = tokio::join!(ep_in.read(&mut buf, Duration::from_secs(5)), async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        ep_in.cancel();
+    });
     assert!(matches!(res, Err(usb_core::UsbError::Cancelled)));
 
     ep_in.mock_pipe().push(b"ok".to_vec());
@@ -273,10 +267,8 @@ async fn control_out_rejects_oversized_payload_and_in_respects_length() {
 
 #[tokio::test]
 async fn activate_alt_validates_and_updates_endpoints() {
-    use usb_core::descriptors::{
-        ConfigDescriptor, InterfaceDescriptor,
-    };
     use usb_core::UsbError;
+    use usb_core::descriptors::{ConfigDescriptor, InterfaceDescriptor};
 
     let backend = MockBackend::new();
     let config = ConfigDescriptor {
@@ -317,18 +309,16 @@ async fn activate_alt_validates_and_updates_endpoints() {
         Ok(_) => panic!("invalid alt setting must fail"),
         Err(err) => err,
     };
-    assert!(matches!(
-        err,
-        UsbError::NoInterface {
-            iface: 0,
-            alt: 7
-        }
-    ));
+    assert!(matches!(err, UsbError::NoInterface { iface: 0, alt: 7 }));
 
     let unclaimed = dev.claim_interface(0).await.unwrap();
     let iface = unclaimed.activate_alt(1).await.unwrap();
     assert_eq!(iface.descriptor().alt_setting, 1);
-    assert!(iface.endpoint::<Bulk, In>(usb_core::EndpointAddr::new(0x82)).is_err());
+    assert!(
+        iface
+            .endpoint::<Bulk, In>(usb_core::EndpointAddr::new(0x82))
+            .is_err()
+    );
     let ep = iface
         .endpoint::<Bulk, In>(usb_core::EndpointAddr::new(0x83))
         .unwrap();

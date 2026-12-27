@@ -539,9 +539,11 @@ impl<B: Backend, T: TransferType, D: Direction> Endpoint<B, T, D> {
             (TransferKind::Interrupt, Dir::In) => Ok(retype_endpoint(
                 Endpoint::<B, Interrupt, In>::open_typed(iface, desc)?,
             )),
-            (TransferKind::Interrupt, Dir::Out) => Ok(retype_endpoint(
-                Endpoint::<B, Interrupt, Out>::open_typed(iface, desc)?,
-            )),
+            (TransferKind::Interrupt, Dir::Out) => {
+                Ok(retype_endpoint(Endpoint::<B, Interrupt, Out>::open_typed(
+                    iface, desc,
+                )?))
+            }
             (TransferKind::Isochronous, _) => Err(UsbError::Unsupported(
                 "isochronous endpoints require packets_per_urb; use Interface::iso_in/iso_out",
             )),

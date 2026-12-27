@@ -1030,15 +1030,30 @@ mod tests {
         ];
         // crypto_random
         prepare_specs.push(Some(vec![0x02]));
-        prepare_specs.push(Some({ let mut v=vec![0x02,0x00]; v.extend(std::iter::repeat_n(0xABu8,32)); v.extend([0x12,0x34]); v }));
+        prepare_specs.push(Some({
+            let mut v = vec![0x02, 0x00];
+            v.extend(std::iter::repeat_n(0xABu8, 32));
+            v.extend([0x12, 0x34]);
+            v
+        }));
         // crypto_nonce x2
         for _ in 0..2 {
             prepare_specs.push(Some(vec![0x02]));
-            prepare_specs.push(Some({ let mut v=vec![0x02,0x00]; v.extend(0u8..32); v.extend([0x55,0x66]); v }));
+            prepare_specs.push(Some({
+                let mut v = vec![0x02, 0x00];
+                v.extend(0u8..32);
+                v.extend([0x55, 0x66]);
+                v
+            }));
         }
         // crypto_sign
         prepare_specs.push(Some(vec![0x02]));
-        prepare_specs.push(Some({ let mut v=vec![0x02,0x00]; v.extend(std::iter::repeat_n(0xCDu8,64)); v.extend([0x7D,0xE0]); v }));
+        prepare_specs.push(Some({
+            let mut v = vec![0x02, 0x00];
+            v.extend(std::iter::repeat_n(0xCDu8, 64));
+            v.extend([0x7D, 0xE0]);
+            v
+        }));
         // prepare register writes + start capture command
         prepare_specs.push(ack()); // write_reg 0x15 0x03
         prepare_specs.push(ack()); // write_regs unknown

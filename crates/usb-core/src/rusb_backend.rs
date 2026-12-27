@@ -368,17 +368,13 @@ extern "system" fn transfer_cb(transfer: *mut rusb::ffi::libusb_transfer) {
         let timeout = state.timeout;
 
         let res = match status {
-            s if s == rusb::constants::LIBUSB_TRANSFER_COMPLETED => {
-                Ok(actual.min(state.buf.len()))
-            }
+            s if s == rusb::constants::LIBUSB_TRANSFER_COMPLETED => Ok(actual.min(state.buf.len())),
             s if s == rusb::constants::LIBUSB_TRANSFER_CANCELLED => Err(UsbError::Cancelled),
             s if s == rusb::constants::LIBUSB_TRANSFER_ERROR => {
                 Err(UsbError::Backend("libusb transfer error".into()))
             }
             s if s == rusb::constants::LIBUSB_TRANSFER_TIMED_OUT => Err(UsbError::Timeout(timeout)),
-            s if s == rusb::constants::LIBUSB_TRANSFER_STALL => {
-                Err(UsbError::Stall { endpoint })
-            }
+            s if s == rusb::constants::LIBUSB_TRANSFER_STALL => Err(UsbError::Stall { endpoint }),
             s if s == rusb::constants::LIBUSB_TRANSFER_NO_DEVICE => Err(UsbError::Disconnected),
             s if s == rusb::constants::LIBUSB_TRANSFER_OVERFLOW => {
                 Err(UsbError::Protocol("transfer overflow".into()))
@@ -429,11 +425,7 @@ impl TransferCancel for RusbCancelToken {
     }
 }
 
-fn fail_transfer(
-    state_ptr: *mut TransferState,
-    slot: &TransferSlot,
-    err: UsbError,
-) {
+fn fail_transfer(state_ptr: *mut TransferState, slot: &TransferSlot, err: UsbError) {
     let transfer = slot.ptr.swap(std::ptr::null_mut(), Ordering::AcqRel);
     if !transfer.is_null() {
         unsafe { rusb::ffi::libusb_free_transfer(transfer) };
@@ -480,9 +472,7 @@ fn submit_async_transfer(
     }
 
     let slot = Arc::new(TransferSlot::new(transfer));
-    let token = RusbCancelToken {
-        slot: slot.clone(),
-    };
+    let token = RusbCancelToken { slot: slot.clone() };
 
     let len = buf.len();
     let buf_ptr = buf.as_mut_ptr();
