@@ -489,6 +489,12 @@ Standard GET_DESCRIPTOR (device)
 - **Cancellation**: dropping a transfer future requests backend cancellation (`cancel_all`/per-transfer). Interface drop releases the claim and cancels in-flight transfers. No async Drop; release is best-effort/non-blocking.
 - **Isochronous**: fixed-layout `IsoInBuffer`/`IsoOutBuffer` (packets + contiguous data) for zero-realloc resubmission. Backend ISO traits expose submit/cancel; `Endpoint` provides typed ISO submit and `IsoInStream` ring resubmission with configurable missed-packet policy (`Report` / `FailStream`). Per-packet status distinguishes `Ok` / `Missed` / `TransactionError` / `Cancelled`. Platform note: real ISO queues depend on backend support (nusb 0.2.x currently reports `Unsupported`; rusb backend is legacy/experimental for ISO; mock backend is fully implemented for tests).
 - **Cross-platform**: `nusb` is the primary pure-Rust backend (no libusb). Linux needs udev rules/caps, Windows uses WinUSB/WinUSB-compatible access for generic devices (CH340 often uses vendor driver; FTDI via WinUSB/libusb driver), macOS uses IOUSBHost. `rusb` remains available as an optional legacy libusb compatibility backend. Hotplug is exposed as a stream; unsupported backends return `UsbError::Unsupported`.
+
+### Platform notes (nusb backend)
+
+- **Linux**: user-space USB access typically requires udev rules (or `CAP_SYS_RAWIO`/root). Real smoke probe in this repo is manual (`linux_nusb_smoke`, `--ignored`); CI validates compile/tests.
+- **Windows**: generic USB access usually requires a WinUSB-compatible driver/binding for the target interface; some vendor devices (e.g. CH340) use vendor drivers. A safe read-only smoke probe passed on Windows (enumerate/open/active config/descriptor); destructive operations (claim/reset/write) should be tested on a dedicated device.
+- **macOS**: uses IOUSBHost via `nusb`; app/tool may need appropriate entitlements/permissions for USB device access depending on distribution/sandboxing. Manual smoke test is provided (`macos_nusb_smoke`, `--ignored`); macOS runtime validation should be run on real hardware.
 - **Safety**: `#![forbid(unsafe_code)]` in core/drivers. Any unavoidable unsafe in a future backend adapter must be isolated in a small module with invariants documented and fuzzed.
 
 ## Implementation plan
