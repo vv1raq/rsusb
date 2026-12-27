@@ -472,6 +472,72 @@ pub struct SwdSession {
     pub debug_entered: bool,
 }
 
+/// Lightweight MEM-AP handle bound to an ST-Link session.
+#[derive(Clone, Copy)]
+pub struct MemAp<'a, B: Backend> {
+    link: &'a StLink<B>,
+    ap: u8,
+}
+
+impl<'a, B: Backend> MemAp<'a, B> {
+    /// AP number.
+    pub fn ap(&self) -> u8 {
+        self.ap
+    }
+
+    /// Read AP IDR.
+    pub async fn idr(&self) -> std::result::Result<u32, SwdError> {
+        Ok(self.link.ap_read_idr(self.ap).await?)
+    }
+
+    /// Read 32-bit memory word.
+    pub async fn read_u32(
+        &self,
+        cfg: MemAccessConfig,
+        addr: u32,
+    ) -> std::result::Result<u32, SwdError> {
+        let mut cfg = cfg;
+        cfg.ap = self.ap;
+        self.link.mem_ap_read_u32(cfg, addr).await
+    }
+
+    /// Write 32-bit memory word.
+    pub async fn write_u32(
+        &self,
+        cfg: MemAccessConfig,
+        addr: u32,
+        value: u32,
+    ) -> std::result::Result<(), SwdError> {
+        let mut cfg = cfg;
+        cfg.ap = self.ap;
+        self.link.mem_ap_write_u32(cfg, addr, value).await
+    }
+
+    /// Read 32-bit block.
+    pub async fn read_block_u32(
+        &self,
+        cfg: MemAccessConfig,
+        addr: u32,
+        out: &mut [u32],
+    ) -> std::result::Result<(), SwdError> {
+        let mut cfg = cfg;
+        cfg.ap = self.ap;
+        self.link.mem_ap_read_block_u32(cfg, addr, out).await
+    }
+
+    /// Write 32-bit block.
+    pub async fn write_block_u32(
+        &self,
+        cfg: MemAccessConfig,
+        addr: u32,
+        data: &[u32],
+    ) -> std::result::Result<(), SwdError> {
+        let mut cfg = cfg;
+        cfg.ap = self.ap;
+        self.link.mem_ap_write_block_u32(cfg, addr, data).await
+    }
+}
+
 /// High-level SWD access errors.
 #[derive(Debug, thiserror::Error)]
 pub enum SwdError {
@@ -1115,6 +1181,38 @@ impl<B: Backend> StLink<B> {
         self.dp_read(DpReg::RdBuff).await
     }
 
+    /// Basic DP debug power-up sequence (CTRL/STAT CDBGPWRUPREQ/CSYSPWRUPREQ).
+    pub async fn dp_power_up_debug(&self) -> std::result::Result<u32, StLinkError> {
+        const DBG_PWRUP_REQ: u32 = (1 << 28) | (1 << 30);
+        const DBG_PWRUP_ACK: u32 = (1 << 29) | (1 << 31);
+        self.dp_write(DpReg::CtrlStat, DBG_PWRUP_REQ).await?;
+        for _ in 0..16 {
+            let v = self.dp_read(DpReg::CtrlStat).await?;
+            if (v & DBG_PWRUP_ACK) == DBG_PWRUP_ACK {
+                return Ok(v);
+            }
+        }
+        Err(StLinkError::Protocol("DP debug power-up ack timeout"))
+    }
+
+    /// Return a MEM-AP handle for the given AP number.
+    pub fn mem_ap(&self, ap: u8) -> MemAp<'_, B> {
+        MemAp { link: self, ap }
+    }
+
+    /// Discover MEM-APs by probing IDR registers (best-effort).
+    pub async fn discover_mem_aps(&self, max_aps: u8) -> Vec<(u8, u32)> {
+        let mut out = Vec::new();
+        for ap in 0..max_aps {
+            if let Ok(idr) = self.ap_read_idr(ap).await {
+                if idr != 0 {
+                    out.push((ap, idr));
+                }
+            }
+        }
+        out
+    }
+
     /// Read a DP/AP register with WAIT retry and sticky-error recovery.
     pub async fn read_debug_reg_robust(
         &self,
@@ -1400,13 +1498,12 @@ impl<B: Backend> StLink<B> {
         match self.read_mem_bulk(addr, out, cfg).await {
             Ok(()) => Ok(()),
             Err(e) => {
-                // Fallback for simple aligned 32-bit reads.
+                // Fallback for aligned 32-bit reads via MEM-AP block access.
                 if addr % 4 == 0 && out.len() % 4 == 0 {
-                    let mut off = 0usize;
-                    while off < out.len() {
-                        let w = self.mem_ap_read_u32(cfg, addr + off as u32).await?;
-                        out[off..off + 4].copy_from_slice(&w.to_le_bytes());
-                        off += 4;
+                    let mut words = vec![0u32; out.len() / 4];
+                    self.mem_ap_read_block_u32(cfg, addr, &mut words).await?;
+                    for (i, w) in words.into_iter().enumerate() {
+                        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
                     }
                     Ok(())
                 } else {
@@ -1430,14 +1527,11 @@ impl<B: Backend> StLink<B> {
             Ok(()) => Ok(()),
             Err(e) => {
                 if addr % 4 == 0 && data.len() % 4 == 0 {
-                    let mut off = 0usize;
-                    while off < data.len() {
-                        let mut b = [0u8; 4];
-                        b.copy_from_slice(&data[off..off + 4]);
-                        self.mem_ap_write_u32(cfg, addr + off as u32, u32::from_le_bytes(b))
-                            .await?;
-                        off += 4;
+                    let mut words = Vec::with_capacity(data.len() / 4);
+                    for chunk in data.chunks_exact(4) {
+                        words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                     }
+                    self.mem_ap_write_block_u32(cfg, addr, &words).await?;
                     Ok(())
                 } else {
                     Err(SwdError::StLink(e))
