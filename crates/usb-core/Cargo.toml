@@ -19,7 +19,7 @@ all-features = true
 
 [features]
 default = ["rt-tokio"]
-backend-nusb = ["dep:nusb", "dep:futures-core", "rt-tokio"]
+backend-nusb = ["dep:nusb", "nusb/tokio", "dep:futures-core", "rt-tokio"]
 backend-rusb = ["dep:rusb", "dep:libc", "rt-tokio"]
 rt-tokio = ["dep:tokio"]
 iso = []
