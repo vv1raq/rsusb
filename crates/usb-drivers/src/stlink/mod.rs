@@ -21,7 +21,7 @@
 //! - All supported probes use the ST-Link debug API v2 or v3 command set;
 //!   API v1 (ST-Link/V1) is not implemented.
 //! - Every USB command block is a zero-padded 16-byte transfer.
-//! - Memory read/write commands carry the MEM-AP number and CSW[31:8] when
+//! - Memory read/write commands carry the MEM-AP number and CSW\[31:8\] when
 //!   the probe firmware supports it (V2 J32+ / V3 J2+ / V4), and their data
 //!   phase is followed by a separate last-R/W status query.
 //! - Status byte `0x0d` (`JTAG_WRITE_VERIF_ERROR`) is reported as an error
