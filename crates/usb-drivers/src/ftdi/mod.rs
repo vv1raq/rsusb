@@ -424,10 +424,8 @@ impl<B: Backend> FtdiPort<B> {
             .activate_default()
             .await?;
 
-        let (in_addr, out_addr) = discover_bulk_endpoints(&iface).unwrap_or((
-            0x81 + port.interface_number() * 2,
-            0x02 + port.interface_number() * 2,
-        ));
+        let (in_addr, out_addr) =
+            discover_bulk_endpoints(&iface).ok_or(FtdiError::NoEndpoints(port.as_str()))?;
         let ep_in = iface.bulk_in(in_addr)?;
         let ep_out = iface.bulk_out(out_addr)?;
 
@@ -539,8 +537,6 @@ impl<B: Backend> FtdiPort<B> {
 
     /// Set modem control lines (DTR/RTS).
     pub async fn set_modem_control(&mut self, dtr: bool, rts: bool) -> Result<()> {
-        self.dtr = dtr;
-        self.rts = rts;
         let mut value: u16 = 0;
         if dtr {
             value |= MCR_DTR | MCR_DTR_ENABLE;
@@ -553,7 +549,10 @@ impl<B: Backend> FtdiPort<B> {
             value |= MCR_RTS_ENABLE; // deselect/clear RTS
         }
         self.vendor_out(SIO_SET_MODEM_CTRL, value, self.port.index())
-            .await
+            .await?;
+        self.dtr = dtr;
+        self.rts = rts;
+        Ok(())
     }
 
     /// Set DTR line.
@@ -589,24 +588,35 @@ impl<B: Backend> FtdiPort<B> {
 
     /// Read bytes from the device.
     ///
-    /// FTDI prefixes each IN packet with 2 modem-status bytes. This method strips
-    /// those bytes and returns only payload data. If a packet contains only the
-    /// 2-byte status header, it is consumed and another read is attempted until
-    /// payload data is available, the buffer is too small, or the transfer returns 0.
+    /// FTDI prefixes every bulk IN packet (up to the endpoint's max packet size)
+    /// with 2 modem/line-status bytes, in both UART and MPSSE modes. This method
+    /// reads one packet at a time, strips its status header, and returns only
+    /// payload data. Status-only packets are consumed and another read is
+    /// attempted until payload is available, the timeout expires, or the device
+    /// returns a zero-length transfer.
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        // Read into a temp buffer large enough for status + payload.
-        let mut raw = vec![0u8; buf.len().saturating_add(2).max(64)];
+        // Read at most one full USB packet so the 2-byte status header can be
+        // stripped from every packet rather than only the first one in a
+        // multi-packet transfer.
+        let packet_size = usize::from(self.ep_in.max_packet_size()).max(3);
+        let mut raw = vec![0u8; packet_size];
+        let deadline = std::time::Instant::now() + self.timeout;
         loop {
-            let n = self.ep_in.read(&mut raw, self.timeout).await?;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(UsbError::Timeout(self.timeout));
+            }
+            let n = self.ep_in.read(&mut raw, remaining).await?;
             if n == 0 {
                 return Ok(0);
             }
-            if n == 1 {
-                // Malformed short packet: treat as no payload but update what we can.
-                return Ok(0);
+            if n < 2 {
+                return Err(UsbError::Protocol(
+                    "short FTDI IN packet (missing status header)".into(),
+                ));
             }
             self.update_status_from_packet(&raw[..n]);
             if n == 2 {
@@ -657,12 +667,12 @@ impl<B: Backend> FtdiPort<B> {
         self.purge_tx().await?;
 
         // Set latency timer to a low value for responsive MPSSE.
-        let _ = self.set_latency_timer(16).await;
+        self.set_latency_timer(16).await?;
 
-        // Enable MPSSE mode. For ADBUS setup, FTDI uses: low byte = value,
-        // high byte = direction, then bitmode in high byte of wValue[1] (0x02).
-        let value = u16::from(cfg.value_low) | (u16::from(cfg.direction_low) << 8);
-        let wvalue = value | (u16::from(BITMODE_MPSSE) << 8);
+        // Enable MPSSE mode: wValue = (mode << 8) | bitmask. The full 8-bit mask
+        // is required by FTDI's MPSSE setup; pin directions/values are
+        // programmed by the SET_BITS_LOW command below.
+        let wvalue = 0x00FFu16 | (u16::from(BITMODE_MPSSE) << 8);
         self.vendor_out(SIO_SET_BITMODE, wvalue, self.port.index())
             .await?;
 
@@ -697,34 +707,33 @@ impl<B: Backend> FtdiPort<B> {
         self.write_all(data).await
     }
 
-    /// Read raw MPSSE response bytes (status bytes stripped).
+    /// Read raw MPSSE response bytes (per-packet status bytes stripped).
     pub async fn mpsse_read(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.read(buf).await
     }
 
-    /// Synchronize MPSSE by sending bad command 0xAA and expecting 0xFA 0xAA.
+    /// Synchronize MPSSE by sending bad commands 0xAA/0xAB and expecting their
+    /// 0xFA-prefixed error responses.
     pub async fn sync_mpsse(&mut self) -> std::result::Result<(), FtdiError> {
-        // Bad command 0xAA should echo 0xFA 0xAA. Also send 0xAB as a second probe
-        // (common practice) to make sync robust.
         self.write_all(&[0xAA, 0xAB]).await?;
 
+        let packet_size = usize::from(self.ep_in.max_packet_size()).max(3);
+        let mut raw = vec![0u8; packet_size];
         let mut collected = Vec::new();
-        let mut buf = [0u8; 64];
         let deadline = std::time::Instant::now() + self.timeout;
         while std::time::Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let to = remaining.min(Duration::from_millis(100));
-            match self.ep_in.read(&mut buf, to).await {
+            match self.ep_in.read(&mut raw, to).await {
+                Ok(0) => continue,
+                Ok(n) if n < 2 => {
+                    return Err(FtdiError::Usb(UsbError::Protocol(
+                        "short FTDI IN packet (missing status header)".into(),
+                    )));
+                }
                 Ok(n) => {
-                    if n == 0 {
-                        continue;
-                    }
-                    if n <= 2 {
-                        self.update_status_from_packet(&buf[..n]);
-                        continue;
-                    }
-                    self.update_status_from_packet(&buf[..n]);
-                    collected.extend_from_slice(&buf[2..n]);
+                    self.update_status_from_packet(&raw[..n]);
+                    collected.extend_from_slice(&raw[2..n]);
                     if contains_mpsse_bad_command_echo(&collected, 0xAA)
                         && contains_mpsse_bad_command_echo(&collected, 0xAB)
                     {
@@ -1001,14 +1010,12 @@ fn mpsse_divisor(chip: ChipType, clock_hz: u32) -> std::result::Result<(u16, boo
         }
     }
 
-    // Fallback: use no-div5 formula clamped.
-    if let Some((_, divisor, div5)) = best {
-        return Ok((divisor, div5));
+    match best {
+        Some((_, divisor, div5)) => Ok((divisor, div5)),
+        None => Err(FtdiError::InvalidConfig(
+            "mpsse clock out of supported range",
+        )),
     }
-    let b = candidates[0].0;
-    let denom = 2u32 * clock_hz.max(1);
-    let divisor = ((b + denom / 2) / denom).saturating_sub(1).min(0xFFFF);
-    Ok((divisor as u16, false))
 }
 
 fn contains_mpsse_bad_command_echo(buf: &[u8], bad: u8) -> bool {
@@ -1096,6 +1103,47 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!(buf[0], b'A');
         assert!(port.modem_status().cts);
+    }
+
+    #[tokio::test]
+    async fn read_strips_status_header_from_packet() {
+        let endpoints = vec![
+            ep(0x81, TransferKind::Bulk, Dir::In, 64),
+            ep(0x02, TransferKind::Bulk, Dir::Out, 64),
+        ];
+        let dev = simple_device(VID_FTDI, pid::FT232H, endpoints);
+        let backend = MockBackend::new();
+        let _id = backend.add_device(dev);
+        let host = Host::from_backend(backend);
+        let mut port = FtdiPort::open_first_with_pid(&host, pid::FT232H, Port::A)
+            .await
+            .unwrap();
+
+        // Simulate a transfer spanning two max-size packets: each starts with a
+        // 2-byte status header. The second header must never leak into payload.
+        let mut transfer = vec![0x10, 0x60];
+        transfer.extend(std::iter::repeat_n(b'A', 62));
+        transfer.extend_from_slice(&[0x20, 0x60]);
+        transfer.extend(std::iter::repeat_n(b'B', 62));
+        port.ep_in.mock_pipe().push(transfer);
+
+        let mut buf = [0u8; 70];
+        let n = port.read(&mut buf).await.unwrap();
+        assert_eq!(n, 62);
+        assert!(buf[..n].iter().all(|&b| b == b'A'));
+    }
+
+    #[test]
+    fn mpsse_divisor_rejects_out_of_range_clock() {
+        assert!(mpsse_divisor(ChipType::Ft232H, 30_000_001).is_err());
+        assert!(mpsse_divisor(ChipType::Ft232H, 1).is_err());
+        assert!(mpsse_divisor(ChipType::Ft2232D, 3_000_001).is_err());
+        // Low H-series clocks switch to the divide-by-5 12MHz base clock.
+        let (div, div5) = mpsse_divisor(ChipType::Ft232H, 92).unwrap();
+        assert!(div5);
+        assert!(div > 60_000);
+        let actual = 12_000_000 / (2 * (u32::from(div) + 1));
+        assert!(actual.abs_diff(92) <= 1);
     }
 
     #[test]

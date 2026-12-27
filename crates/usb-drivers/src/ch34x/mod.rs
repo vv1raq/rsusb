@@ -240,6 +240,9 @@ pub enum Ch34xError {
     /// No suitable bulk endpoint found in the interface descriptor.
     #[error("no suitable bulk endpoint found in interface")]
     NoEndpoint,
+    /// Multiple bulk endpoints were found for the same direction.
+    #[error("ambiguous bulk endpoint layout in interface descriptor")]
+    AmbiguousEndpoint,
     /// Chip variant is not supported.
     #[error("unsupported chip variant (version byte {0})")]
     UnsupportedChip(u8),
@@ -300,7 +303,33 @@ impl<B: Backend> Ch340<B> {
         id: &usb_core::device::DeviceId,
     ) -> std::result::Result<Self, Ch34xError> {
         let dev = host.open_id(id).await?.into_active().await?;
-        let iface = dev.claim_interface(0).await?.activate_default().await?;
+        let iface_number = {
+            let config = dev
+                .info()
+                .configs
+                .iter()
+                .find(|c| c.configuration_value == dev.configuration())
+                .ok_or(UsbError::NoConfiguration(dev.configuration()))?;
+            config
+                .interfaces
+                .iter()
+                .find(|i| {
+                    i.alt_setting == 0
+                        && i.endpoints.iter().any(|e| {
+                            e.kind == TransferKind::Bulk && e.direction == Dir::In
+                        })
+                        && i.endpoints.iter().any(|e| {
+                            e.kind == TransferKind::Bulk && e.direction == Dir::Out
+                        })
+                })
+                .map(|i| i.number)
+                .ok_or(Ch34xError::NoEndpoint)?
+        };
+        let iface = dev
+            .claim_interface(iface_number)
+            .await?
+            .activate_default()
+            .await?;
 
         let (ep_in_addr, ep_out_addr) = discover_endpoints(&iface)?;
         let ep_in = iface.bulk_in(ep_in_addr)?;
@@ -388,13 +417,16 @@ impl<B: Backend> Ch340<B> {
     /// `modem_lines` as logical asserted-state bits and writes them directly,
     /// so `true` asserts the line.
     pub async fn set_rts(&mut self, state: bool) -> std::result::Result<(), Ch34xError> {
+        let mut lines = self.modem_lines;
         if state {
-            self.modem_lines |= 0x01;
+            lines |= 0x01;
         } else {
-            self.modem_lines &= !0x01;
+            lines &= !0x01;
         }
-        self.vendor_write(REQ_WRITE_MODEM, u16::from(self.modem_lines), 0)
-            .await
+        self.vendor_write(REQ_WRITE_MODEM, u16::from(lines), 0)
+            .await?;
+        self.modem_lines = lines;
+        Ok(())
     }
 
     /// Set the DTR line state.
@@ -403,24 +435,30 @@ impl<B: Backend> Ch340<B> {
     /// `modem_lines` as logical asserted-state bits and writes them directly,
     /// so `true` asserts the line.
     pub async fn set_dtr(&mut self, state: bool) -> std::result::Result<(), Ch34xError> {
+        let mut lines = self.modem_lines;
         if state {
-            self.modem_lines |= 0x02;
+            lines |= 0x02;
         } else {
-            self.modem_lines &= !0x02;
+            lines &= !0x02;
         }
-        self.vendor_write(REQ_WRITE_MODEM, u16::from(self.modem_lines), 0)
-            .await
+        self.vendor_write(REQ_WRITE_MODEM, u16::from(lines), 0)
+            .await?;
+        self.modem_lines = lines;
+        Ok(())
     }
 
     /// Assert or de-assert the break condition on the TX line.
     pub async fn set_break(&mut self, on: bool) -> std::result::Result<(), Ch34xError> {
+        let mut lines = self.modem_lines;
         if on {
-            self.modem_lines |= 0x08;
+            lines |= 0x08;
         } else {
-            self.modem_lines &= !0x08;
+            lines &= !0x08;
         }
-        self.vendor_write(REQ_WRITE_MODEM, u16::from(self.modem_lines), 0)
-            .await
+        self.vendor_write(REQ_WRITE_MODEM, u16::from(lines), 0)
+            .await?;
+        self.modem_lines = lines;
+        Ok(())
     }
 
     /// Set both DTR and RTS at once (preserving any break state).
@@ -439,9 +477,10 @@ impl<B: Backend> Ch340<B> {
         if rts {
             lines |= 0x01;
         }
-        self.modem_lines = lines;
         self.vendor_write(REQ_WRITE_MODEM, u16::from(lines), 0)
-            .await
+            .await?;
+        self.modem_lines = lines;
+        Ok(())
     }
 
     /// Read combined modem + line status (vendor request 0xA5).
@@ -475,10 +514,7 @@ impl<B: Backend> Ch340<B> {
     pub async fn flush(&self) -> Result<()> {
         let start = std::time::Instant::now();
         loop {
-            let (_m, line) = self
-                .get_status()
-                .await
-                .map_err(|e| UsbError::Protocol(e.to_string()))?;
+            let (_m, line) = self.get_status().await?;
             if line.temt {
                 return Ok(());
             }
@@ -510,7 +546,8 @@ impl<B: Backend> Ch340<B> {
         self.vendor_write(REQ_WRITE_REG0, CH34X_REG_18_ENABLE, 0)
             .await?;
         // 2. Reset modem control lines to a known state.
-        let _ = self.vendor_write(REQ_WRITE_MODEM, 0, 0).await;
+        self.vendor_write(REQ_WRITE_MODEM, 0, 0).await?;
+        self.modem_lines = 0;
         Ok(())
     }
 
@@ -535,7 +572,9 @@ impl<B: Backend> Ch340<B> {
             .in_transfer(req)
             .await?;
         if data.len() < 2 {
-            return Err(Ch34xError::InitHandshake);
+            return Err(Ch34xError::Usb(UsbError::Protocol(format!(
+                "short vendor read response for request {request:#04x}"
+            ))));
         }
         Ok(u16::from_le_bytes([data[0], data[1]]))
     }
@@ -567,14 +606,18 @@ fn discover_endpoints<B: Backend>(
     iface: &Interface<B, iface_state::Claimed>,
 ) -> std::result::Result<(u8, u8), Ch34xError> {
     let desc = iface.descriptor();
-    let mut ep_in: Option<u8> = None;
-    let mut ep_out: Option<u8> = None;
-    for ep in &desc.endpoints {
-        match (ep.direction, ep.kind) {
-            (Dir::In, TransferKind::Bulk) => ep_in = Some(ep.address),
-            (Dir::Out, TransferKind::Bulk) => ep_out = Some(ep.address),
-            _ => {}
-        }
+    let mut bulk_in = desc
+        .endpoints
+        .iter()
+        .filter(|ep| ep.kind == TransferKind::Bulk && ep.direction == Dir::In);
+    let mut bulk_out = desc
+        .endpoints
+        .iter()
+        .filter(|ep| ep.kind == TransferKind::Bulk && ep.direction == Dir::Out);
+    let ep_in = bulk_in.next().map(|ep| ep.address);
+    let ep_out = bulk_out.next().map(|ep| ep.address);
+    if bulk_in.next().is_some() || bulk_out.next().is_some() {
+        return Err(Ch34xError::AmbiguousEndpoint);
     }
     match (ep_in, ep_out) {
         (Some(in_addr), Some(out_addr)) => Ok((in_addr, out_addr)),
