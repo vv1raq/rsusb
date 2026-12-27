@@ -25,7 +25,7 @@ rsusb/
 
 | Crate | Responsibility | Key deps |
 |---|---|---|
-| `usb-core` | Backend abstraction, typestate device/interface/endpoint, control builder, hotplug, isochronous API, errors | `nusb` (opt), `rusb` (opt), `tokio`/`smol` (opt), `futures-core`, `thiserror`, `bytes` |
+| `usb-core` | Backend abstraction, typestate device/interface/endpoint, control builder, hotplug, isochronous API, errors | `nusb` (opt), `rusb` (opt), `tokio` (opt), `futures-core`, `thiserror`, `bytes` |
 | `usb-drivers` | FTDI, CH34x (CH340/341/342/343), ST-Link, Saleae Logic/Logic16/Logic Pro drivers | `usb-core` |
 | `usb-cli` | `list`/`tree`/`watch`/`decode-control`/`tui` | `clap`, `ratatui`, `crossterm`, `usb-core` |
 
@@ -33,12 +33,11 @@ rsusb/
 
 | Feature | Default | Meaning |
 |---|---:|---|
-| `rt-tokio` | yes | Tokio runtime integration / tests |
-| `rt-smol` | no | smol runtime integration (runtime-agnostic core; adapter) |
-| `backend-nusb` | no (on in CLI) | Pure-Rust `nusb` backend |
-| `backend-rusb` | no | libusb backend via `rusb` (blocking pool + cancel) |
+| `rt-tokio` | yes | Tokio integration (required by all async backends and `test-util`) |
+| `backend-nusb` | no (on in CLI) | Pure-Rust `nusb` backend (implies `rt-tokio`) |
+| `backend-rusb` | no | libusb backend via `rusb` (implies `rt-tokio`) |
 | `iso` | no | Compatibility feature flag (isochronous API is available in `usb-core`; backend ISO queue support depends on backend) |
-| `test-util` | no | Mock backend for unit/integration tests |
+| `test-util` | no | Mock backend for unit/integration tests (implies `rt-tokio`) |
 
 ## Key types and traits (core)
 

@@ -1,7 +1,8 @@
 //! Async, cross-platform, typestate-driven USB core.
 //!
-//! The public API is backend-agnostic. The default backend is `nusb` (pure Rust),
-//! with an optional `rusb` (libusb) backend behind a feature flag.
+//! The public API is backend-agnostic. Enable a backend feature to use it:
+//! `backend-nusb` (pure Rust, async) or `backend-rusb` (libusb via `rusb`).
+//! The default features only enable the Tokio runtime support and no backend.
 //!
 //! # Design
 //! - **Typestate**: device/interface/endpoint states are encoded in types.
@@ -9,7 +10,11 @@
 //!   invalid transfers (e.g. write to an IN bulk endpoint) do not compile.
 //! - **Async**: transfer futures are cancel-safe at the API boundary; dropping a
 //!   future requests backend cancellation.
-//! - **No panics**: library code returns [`Result`].
+//! - **No panics**: library code returns [`Result`] for expected failure paths.
+//!
+//! # Unsafe code
+//! The core crate denies `unsafe_code` everywhere except the isolated
+//! `rusb_backend` module, which needs it to bridge `libusb`'s C event loop.
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
@@ -37,10 +42,10 @@ pub mod iso;
 /// Mock backend for tests.
 pub mod mock;
 #[cfg(feature = "backend-nusb")]
-/// Pure-Rust `nusb` backend adapter (skeleton).
+/// Pure-Rust `nusb` backend adapter.
 pub mod nusb_backend;
 #[cfg(feature = "backend-rusb")]
-/// libusb/rusb backend adapter (skeleton).
+/// libusb/rusb backend adapter.
 pub mod rusb_backend;
 
 pub use control::{
@@ -61,7 +66,8 @@ pub use iso::{IsoInBuffer, IsoMissedPolicy, IsoOutBuffer, IsoPacket, IsoPacketSt
 
 /// Host entry point parameterized by a backend.
 ///
-/// With the default `backend-nusb` feature, use [`Host::new`].
+/// With the `backend-nusb` feature enabled, use [`Host::new`]. Otherwise build
+/// a host from any backend with [`Host::from_backend`].
 pub struct Host<B: backend::Backend> {
     backend: B,
 }
@@ -103,6 +109,8 @@ impl<B: backend::Backend> Host<B> {
 #[cfg(feature = "backend-nusb")]
 impl Host<nusb_backend::NusbBackend> {
     /// Create a host using the pure-Rust `nusb` backend.
+    ///
+    /// Requires the `backend-nusb` feature.
     pub fn new() -> Result<Self> {
         Ok(Self::from_backend(nusb_backend::NusbBackend::new()?))
     }

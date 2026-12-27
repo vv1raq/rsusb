@@ -8,19 +8,18 @@ rust-version.workspace = true
 
 [features]
 default = ["rt-tokio"]
-backend-nusb = ["dep:nusb"]
-backend-rusb = ["dep:rusb"]
+backend-nusb = ["dep:nusb", "dep:futures-core", "rt-tokio"]
+backend-rusb = ["dep:rusb", "dep:libc", "rt-tokio"]
 rt-tokio = ["dep:tokio"]
-rt-smol = ["dep:smol"]
 iso = []
 test-util = ["dep:tokio"]
 
 [dependencies]
 nusb = { workspace = true, optional = true }
 rusb = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
-smol = { workspace = true, optional = true }
-futures-core.workspace = true
+futures-core = { workspace = true, optional = true }
 thiserror.workspace = true
 bytes.workspace = true
 smallvec = { workspace = true, features = ["serde"] }
