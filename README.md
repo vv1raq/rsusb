@@ -59,6 +59,39 @@ rsusb/
 | `iso` | no | Compatibility feature flag (isochronous API is available in `usb-core`; backend ISO queue support depends on backend) |
 | `test-util` | no | Mock backend for unit/integration tests (implies `rt-tokio`) |
 
+## libusb parity status (target contract)
+
+This table tracks the goal of being a practical replacement for `libusb` in Rust-first user-space USB apps.
+
+| Area | Status | Notes / current contract |
+|---|---|---|
+| Device enumeration | ✅ Implemented | `Host::enumerate()` returns `DeviceInfo` snapshots (VID/PID/serial/strings/speed/config descriptors). |
+| Open by id/filter | ✅ Implemented | `Host::open` / `open_id`; runtime `DeviceId` is stable-ish (not guaranteed across replug on all platforms). |
+| Device descriptor/config descriptors | ✅ Implemented | Descriptor snapshots are exposed via `UsbDevice`/`DeviceInfo`. |
+| Active config get/set | ✅ Implemented | `active_configuration()` / `configure()` / `set_configuration()` (backend). |
+| Claim/release interface | ✅ Implemented | Typestate `Interface<_, Unclaimed/Claimed>`; release on drop (best-effort). |
+| Alternate setting | ✅ Implemented | `claim_interface_with_alt`, `Interface::set_alt_setting()`. |
+| Control transfers (EP0) | ✅ Implemented | Typed control builder + raw `control_in/out`; timeout passed to backend. |
+| Bulk IN/OUT | ✅ Implemented | Typed endpoints + `submit` futures; returns `(buffer, Result<usize>)` for reuse. |
+| Interrupt IN/OUT | ✅ Implemented | Typed endpoints + `submit` futures. |
+| Clear halt / reset device | ✅ Implemented (API) | `clear_halt()` and `reset_device()/UsbDevice::reset()`; backend/platform behavior may invalidate handle after reset. |
+| Hotplug watch | ✅ Implemented (nusb) | `Host::watch()` stream (`Arrived`/`Left`). Requires backend support. |
+| Cancel/timeout semantics | ⚠️ Partial | Futures should resolve with `Cancelled`/`Timeout`/`Disconnected` (no hang). Per-transfer cancel token exists; behavior is backend-dependent and needs more conformance tests. |
+| Isochronous IN/OUT (real queues) | ❌ Not complete | Core ISO types/streams exist; mock ISO works; `nusb 0.2.10` has no ISO queue API (`Unsupported`); `rusb` ISO not implemented yet (legacy path). |
+| Kernel driver detach/attach | ❌ Not exposed | rusb may detach opportunistically in some cases; no explicit cross-platform API yet. |
+| Full libusb option/config parity | ❌ Not complete | No full 1:1 libusb options API (timeouts/global config/debug/context options/etc.). |
+| Cross-platform production validation | ⚠️ Partial | CI covers fmt/clippy/tests/docs; real hardware validation is limited.
+
+### Transfer/error semantics (current contract)
+
+- **No panics for expected failures**: operations return `Result<_, UsbError>`.
+- **Timeouts**: transfer/control calls take a `Duration`; backends map timeouts to `UsbError::Timeout`.
+- **Cancellation**: dropping a transfer future should request cancellation; pending futures must resolve (no hang) with `Cancelled`/`Disconnected`/error.
+- **Disconnects**: any in-flight or subsequent operation may return `UsbError::Disconnected`.
+- **Short packets**: returned `Ok(n)` may be shorter than requested (caller decides how to handle).
+- **ISO packets**: per-packet status distinguishes `Ok` / `Missed` / `TransactionError` / `Cancelled`.
+- **Unsupported**: backends return `UsbError::Unsupported` for unavailable platform/backend features (e.g. nusb ISO queues).
+
 ## Key types and traits (core)
 
 ```rust
