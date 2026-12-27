@@ -3510,4 +3510,17 @@ mod tests {
         assert_eq!(writes[0][1], DEBUG_APIV2_WRITEDEBUGREG);
         assert_eq!(&writes[0][2..6], &DCB_DHCSR.to_le_bytes());
     }
+
+    #[tokio::test]
+    async fn drive_nrst_command() {
+        let (backend, id) = build_stlink_v2();
+        let host = Host::from_backend(backend);
+        let st = StLink::open_id(&host, &id).await.unwrap();
+        st.ep_in.mock_pipe().push(vec![0x80]);
+        st.drive_nrst(true).await.unwrap();
+        let writes = st.ep_out.mock_pipe().writes();
+        assert_eq!(writes[0][0], CMD_DEBUG_COMMAND);
+        assert_eq!(writes[0][1], DEBUG_APIV2_DRIVE_NRST);
+        assert_eq!(writes[0][2], 1);
+    }
 }
