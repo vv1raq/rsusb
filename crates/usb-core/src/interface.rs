@@ -1,6 +1,8 @@
 use crate::backend::{Backend, DeviceHandle, InterfaceHandle};
 use crate::descriptors::{Dir, EndpointDescriptor, InterfaceDescriptor, TransferKind};
-use crate::endpoint::{Bulk, Direction, Endpoint, EndpointAddr, In, Interrupt, Out, TransferType};
+use crate::endpoint::{
+    Bulk, Direction, Endpoint, EndpointAddr, In, Interrupt, Isochronous, Out, TransferType,
+};
 use crate::error::{Result, UsbError};
 use core::marker::PhantomData;
 use std::sync::Arc;
@@ -116,6 +118,32 @@ impl<B: Backend, const N: u8> Interface<B, state::Claimed, N> {
     /// Open an interrupt OUT endpoint.
     pub fn interrupt_out(&self, addr: u8) -> Result<Endpoint<B, Interrupt, Out>> {
         self.endpoint(EndpointAddr::new(addr))
+    }
+
+    /// Open an isochronous IN endpoint.
+    ///
+    /// `packets_per_urb` controls how many ISO packets are submitted per backend
+    /// transfer and must match buffers used with the endpoint/stream.
+    pub fn iso_in(
+        &self,
+        addr: u8,
+        packets_per_urb: usize,
+    ) -> Result<Endpoint<B, Isochronous, In>> {
+        let ep = self.find_endpoint(addr, TransferKind::Isochronous, Dir::In)?;
+        Endpoint::<B, Isochronous, In>::open(&self.handle, ep, packets_per_urb)
+    }
+
+    /// Open an isochronous OUT endpoint.
+    ///
+    /// `packets_per_urb` controls how many ISO packets are submitted per backend
+    /// transfer and must match buffers used with the endpoint/stream.
+    pub fn iso_out(
+        &self,
+        addr: u8,
+        packets_per_urb: usize,
+    ) -> Result<Endpoint<B, Isochronous, Out>> {
+        let ep = self.find_endpoint(addr, TransferKind::Isochronous, Dir::Out)?;
+        Endpoint::<B, Isochronous, Out>::open(&self.handle, ep, packets_per_urb)
     }
 
     /// Clear a halt/stall condition on an endpoint.

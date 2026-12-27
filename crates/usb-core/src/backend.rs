@@ -3,6 +3,7 @@ use crate::descriptors::{DeviceDescriptor, Dir, TransferKind};
 use crate::device::{DeviceId, DeviceInfo};
 use crate::error::Result;
 use crate::hotplug::{DeviceFilter, HotplugEvent};
+use crate::iso::{IsoInBuffer, IsoOutBuffer};
 use core::future::Future;
 use core::time::Duration;
 
@@ -75,6 +76,10 @@ pub trait InterfaceHandle: Send + Sync + 'static {
     type InterruptIn: InterruptInPipe;
     /// Interrupt OUT pipe.
     type InterruptOut: InterruptOutPipe;
+    /// Isochronous IN pipe.
+    type IsoIn: IsoInPipe;
+    /// Isochronous OUT pipe.
+    type IsoOut: IsoOutPipe;
 
     /// Interface number.
     fn number(&self) -> u8;
@@ -89,6 +94,20 @@ pub trait InterfaceHandle: Send + Sync + 'static {
     fn interrupt_in(&self, address: u8, max_packet: u16) -> Result<Self::InterruptIn>;
     /// Open an interrupt OUT pipe.
     fn interrupt_out(&self, address: u8, max_packet: u16) -> Result<Self::InterruptOut>;
+    /// Open an isochronous IN pipe.
+    fn iso_in(
+        &self,
+        address: u8,
+        max_packet: u16,
+        packets_per_urb: usize,
+    ) -> Result<Self::IsoIn>;
+    /// Open an isochronous OUT pipe.
+    fn iso_out(
+        &self,
+        address: u8,
+        max_packet: u16,
+        packets_per_urb: usize,
+    ) -> Result<Self::IsoOut>;
 
     /// Clear halt/stall condition.
     fn clear_halt(&self, address: u8) -> impl Future<Output = Result<()>> + Send;
@@ -202,6 +221,40 @@ pub trait InterruptOutPipe: Send + Sync + 'static {
         buf: Vec<u8>,
         timeout: Duration,
     ) -> impl Future<Output = (Vec<u8>, Result<usize>)> + Send;
+    /// Cancel all in-flight transfers.
+    fn cancel_all(&self);
+}
+
+/// Isochronous IN transfer primitive.
+///
+/// The backend fills `IsoInBuffer` packet metadata (`actual_len`/`status`) and
+/// payload bytes. The buffer is returned for resubmission without reallocation.
+pub trait IsoInPipe: Clone + Send + Sync + 'static {
+    /// Per-transfer cancel token.
+    type Cancel: TransferCancel;
+    /// Submit an isochronous IN transfer.
+    fn submit(
+        &self,
+        buf: IsoInBuffer,
+        timeout: Duration,
+    ) -> impl Future<Output = (IsoInBuffer, Result<()>)> + Send;
+    /// Cancel all in-flight transfers.
+    fn cancel_all(&self);
+}
+
+/// Isochronous OUT transfer primitive.
+///
+/// The backend consumes packet payloads described by `IsoOutBuffer` metadata and
+/// updates per-packet status/actual lengths on completion.
+pub trait IsoOutPipe: Clone + Send + Sync + 'static {
+    /// Per-transfer cancel token.
+    type Cancel: TransferCancel;
+    /// Submit an isochronous OUT transfer.
+    fn submit(
+        &self,
+        buf: IsoOutBuffer,
+        timeout: Duration,
+    ) -> impl Future<Output = (IsoOutBuffer, Result<()>)> + Send;
     /// Cancel all in-flight transfers.
     fn cancel_all(&self);
 }

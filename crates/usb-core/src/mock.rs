@@ -1,7 +1,8 @@
 use crate::backend::{
     Backend, BulkInPipe, BulkOutPipe, DeviceHandle, HotplugWatch as HotplugWatchTrait,
-    InterfaceHandle, InterruptInPipe, InterruptOutPipe,
+    InterfaceHandle, InterruptInPipe, InterruptOutPipe, IsoInPipe, IsoOutPipe, NoopCancel,
 };
+use crate::iso::{IsoInBuffer, IsoOutBuffer, IsoPacketStatus};
 use crate::control::ControlSetup;
 use crate::descriptors::{
     ConfigDescriptor, DeviceDescriptor, Dir, EndpointDescriptor, InterfaceDescriptor, TransferKind,
@@ -293,6 +294,8 @@ impl InterfaceHandle for MockInterfaceHandle {
     type BulkOut = MockBulkOutPipe;
     type InterruptIn = MockInterruptInPipe;
     type InterruptOut = MockInterruptOutPipe;
+    type IsoIn = MockIsoInPipe;
+    type IsoOut = MockIsoOutPipe;
 
     fn number(&self) -> u8 {
         self.number
@@ -316,6 +319,14 @@ impl InterfaceHandle for MockInterfaceHandle {
     fn interrupt_out(&self, address: u8, _max_packet: u16) -> Result<Self::InterruptOut> {
         ensure_ep(&self.desc, address, TransferKind::Interrupt, Dir::Out)?;
         Ok(MockInterruptOutPipe::new(address))
+    }
+    fn iso_in(&self, address: u8, _max_packet: u16, _packets_per_urb: usize) -> Result<Self::IsoIn> {
+        ensure_ep(&self.desc, address, TransferKind::Isochronous, Dir::In)?;
+        Ok(MockIsoInPipe::new(address))
+    }
+    fn iso_out(&self, address: u8, _max_packet: u16, _packets_per_urb: usize) -> Result<Self::IsoOut> {
+        ensure_ep(&self.desc, address, TransferKind::Isochronous, Dir::Out)?;
+        Ok(MockIsoOutPipe::new(address))
     }
 
     async fn clear_halt(&self, _address: u8) -> Result<()> {
@@ -576,6 +587,191 @@ impl crate::endpoint::Endpoint<MockBackend, crate::endpoint::Bulk, crate::endpoi
     pub fn mock_pipe(&self) -> MockBulkOutPipe {
         match self.pipe_ref() {
             crate::endpoint::PipeInner::BulkOut(p) => p.clone(),
+            _ => panic!("wrong pipe kind"),
+        }
+    }
+}
+
+struct IsoInPipeState {
+    /// Queue of per-packet (status, payload) for the next submitted buffer.
+    frames: VecDeque<Vec<(IsoPacketStatus, Vec<u8>)>>,
+    cancelled: bool,
+    notify: Arc<Notify>,
+}
+
+/// Mock isochronous IN pipe.
+///
+/// Push a frame with [`push_frame`]; each submit consumes one frame and fills
+/// the provided `IsoInBuffer`.
+#[derive(Clone)]
+pub struct MockIsoInPipe {
+    _addr: u8,
+    state: Arc<Mutex<IsoInPipeState>>,
+}
+
+impl MockIsoInPipe {
+    fn new(addr: u8) -> Self {
+        Self {
+            _addr: addr,
+            state: Arc::new(Mutex::new(IsoInPipeState {
+                frames: VecDeque::new(),
+                cancelled: false,
+                notify: Arc::new(Notify::new()),
+            })),
+        }
+    }
+
+    /// Enqueue one frame. Each entry maps to a packet in order.
+    pub fn push_frame(&self, packets: Vec<(IsoPacketStatus, Vec<u8>)>) {
+        let mut st = self.state.lock().expect("mock mutex poisoned");
+        st.frames.push_back(packets);
+        st.notify.notify_one();
+    }
+}
+
+impl IsoInPipe for MockIsoInPipe {
+    type Cancel = NoopCancel;
+    async fn submit(
+        &self,
+        mut buf: IsoInBuffer,
+        _timeout: Duration,
+    ) -> (IsoInBuffer, Result<()>) {
+        loop {
+            let notify = {
+                let mut st = self.state.lock().expect("mock mutex poisoned");
+                if st.cancelled {
+                    st.cancelled = false;
+                    for p in buf.packets_mut() {
+                        p.actual_len = 0;
+                        p.status = IsoPacketStatus::Cancelled;
+                    }
+                    return (buf, Err(UsbError::Cancelled));
+                }
+                if let Some(frame) = st.frames.pop_front() {
+                    for (i, (status, data)) in frame.into_iter().enumerate() {
+                        if i >= buf.packets().len() {
+                            break;
+                        }
+                        let (offset, requested_len) = {
+                            let p = &buf.packets()[i];
+                            (p.offset, p.requested_len)
+                        };
+                        let n = data.len().min(requested_len);
+                        let start = offset;
+                        let end = start + n;
+                        if end <= buf.data_mut().len() {
+                            buf.data_mut()[start..end].copy_from_slice(&data[..n]);
+                        }
+                        let p = &mut buf.packets_mut()[i];
+                        p.actual_len = n;
+                        p.status = status;
+                    }
+                    return (buf, Ok(()));
+                }
+                st.notify.clone()
+            };
+            notify.notified().await;
+        }
+    }
+    fn cancel_all(&self) {
+        let mut st = self.state.lock().expect("mock mutex poisoned");
+        st.cancelled = true;
+        st.notify.notify_waiters();
+    }
+}
+
+struct IsoOutPipeState {
+    /// Captured submitted frames: per-packet (status, payload_len, payload).
+    frames: VecDeque<Vec<(IsoPacketStatus, usize, Vec<u8>)>>,
+    cancelled: bool,
+    notify: Arc<Notify>,
+}
+
+/// Mock isochronous OUT pipe.
+#[derive(Clone)]
+pub struct MockIsoOutPipe {
+    _addr: u8,
+    state: Arc<Mutex<IsoOutPipeState>>,
+}
+
+impl MockIsoOutPipe {
+    fn new(addr: u8) -> Self {
+        Self {
+            _addr: addr,
+            state: Arc::new(Mutex::new(IsoOutPipeState {
+                frames: VecDeque::new(),
+                cancelled: false,
+                notify: Arc::new(Notify::new()),
+            })),
+        }
+    }
+
+    /// Pop next captured frame (for assertions).
+    pub fn pop_frame(&self) -> Option<Vec<(IsoPacketStatus, usize, Vec<u8>)>> {
+        let mut st = self.state.lock().expect("mock mutex poisoned");
+        st.frames.pop_front()
+    }
+}
+
+impl IsoOutPipe for MockIsoOutPipe {
+    type Cancel = NoopCancel;
+    async fn submit(
+        &self,
+        mut buf: IsoOutBuffer,
+        _timeout: Duration,
+    ) -> (IsoOutBuffer, Result<()>) {
+        let mut st = self.state.lock().expect("mock mutex poisoned");
+        if st.cancelled {
+            st.cancelled = false;
+            for p in buf.packets_mut() {
+                p.actual_len = 0;
+                p.status = IsoPacketStatus::Cancelled;
+            }
+            return (buf, Err(UsbError::Cancelled));
+        }
+        let mut frame = Vec::new();
+        let packet_count = buf.packets().len();
+        for i in 0..packet_count {
+            let (offset, requested_len) = {
+                let p = &buf.packets()[i];
+                (p.offset, p.requested_len)
+            };
+            let start = offset.min(buf.data().len());
+            let end = start.saturating_add(requested_len).min(buf.data().len());
+            let payload = buf.data()[start..end].to_vec();
+            let actual_len = payload.len();
+            let status = IsoPacketStatus::Ok;
+            let p = &mut buf.packets_mut()[i];
+            p.actual_len = actual_len;
+            p.status = status;
+            frame.push((status, actual_len, payload));
+        }
+        st.frames.push_back(frame);
+        st.notify.notify_one();
+        (buf, Ok(()))
+    }
+    fn cancel_all(&self) {
+        let mut st = self.state.lock().expect("mock mutex poisoned");
+        st.cancelled = true;
+        st.notify.notify_waiters();
+    }
+}
+
+impl crate::endpoint::Endpoint<MockBackend, crate::endpoint::Isochronous, crate::endpoint::In> {
+    /// Access the underlying mock ISO IN pipe (test utility).
+    pub fn mock_pipe(&self) -> MockIsoInPipe {
+        match self.pipe_ref() {
+            crate::endpoint::PipeInner::IsoIn(p) => p.clone(),
+            _ => panic!("wrong pipe kind"),
+        }
+    }
+}
+
+impl crate::endpoint::Endpoint<MockBackend, crate::endpoint::Isochronous, crate::endpoint::Out> {
+    /// Access the underlying mock ISO OUT pipe (test utility).
+    pub fn mock_pipe(&self) -> MockIsoOutPipe {
+        match self.pipe_ref() {
+            crate::endpoint::PipeInner::IsoOut(p) => p.clone(),
             _ => panic!("wrong pipe kind"),
         }
     }

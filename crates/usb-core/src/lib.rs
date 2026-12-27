@@ -31,7 +31,6 @@ pub mod error;
 pub mod hotplug;
 /// Interface handle and claim typestate.
 pub mod interface;
-#[cfg(feature = "iso")]
 /// Isochronous buffer layout and packet status.
 pub mod iso;
 #[cfg(any(test, feature = "test-util"))]
@@ -55,6 +54,7 @@ pub use endpoint::{
     Bulk, Endpoint, EndpointAddr, In, Interrupt, IsoInCompletion, IsoInStream, IsoInStreamConfig,
     IsoOutCompletion, IsoOutStreamConfig, Isochronous, Out,
 };
+pub use iso::{IsoInBuffer, IsoMissedPolicy, IsoOutBuffer, IsoPacket, IsoPacketStatus};
 pub use error::{Result, UsbError};
 pub use hotplug::{DeviceFilter, HotplugEvent};
 pub use interface::Interface;

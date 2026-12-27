@@ -8,8 +8,9 @@
 
 use crate::backend::{
     Backend, BulkInPipe, BulkOutPipe, DeviceHandle, HotplugWatch, InterfaceHandle, InterruptInPipe,
-    InterruptOutPipe, TransferCancel,
+    InterruptOutPipe, IsoInPipe, IsoOutPipe, TransferCancel,
 };
+use crate::iso::{IsoInBuffer, IsoOutBuffer};
 use crate::control::ControlSetup;
 use crate::descriptors::{
     ConfigDescriptor, DeviceDescriptor, Dir, EndpointDescriptor, InterfaceDescriptor, TransferKind,
@@ -865,6 +866,8 @@ impl InterfaceHandle for RusbInterfaceHandle {
     type BulkOut = RusbBulkOutPipe;
     type InterruptIn = RusbInterruptInPipe;
     type InterruptOut = RusbInterruptOutPipe;
+    type IsoIn = RusbIsoIn;
+    type IsoOut = RusbIsoOut;
 
     fn number(&self) -> u8 {
         self.inner.number
@@ -912,6 +915,28 @@ impl InterfaceHandle for RusbInterfaceHandle {
                 TransferKind::Interrupt,
             )),
         })
+    }
+
+    fn iso_in(
+        &self,
+        _address: u8,
+        _max_packet: u16,
+        _packets_per_urb: usize,
+    ) -> Result<Self::IsoIn> {
+        Err(UsbError::Unsupported(
+            "rusb backend does not support isochronous endpoints yet",
+        ))
+    }
+
+    fn iso_out(
+        &self,
+        _address: u8,
+        _max_packet: u16,
+        _packets_per_urb: usize,
+    ) -> Result<Self::IsoOut> {
+        Err(UsbError::Unsupported(
+            "rusb backend does not support isochronous endpoints yet",
+        ))
     }
 
     async fn clear_halt(&self, address: u8) -> Result<()> {
@@ -1201,4 +1226,33 @@ impl HotplugWatch for RusbHotplugWatch {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
+}
+/// Isochronous IN pipe (not supported by rusb backend yet).
+#[derive(Clone, Debug)]
+pub struct RusbIsoIn;
+impl IsoInPipe for RusbIsoIn {
+    type Cancel = RusbCancelToken;
+    async fn submit(
+        &self,
+        buf: IsoInBuffer,
+        _timeout: core::time::Duration,
+    ) -> (IsoInBuffer, crate::error::Result<()>) {
+        (buf, Err(UsbError::Unsupported("rusb backend does not support isochronous endpoints yet")))
+    }
+    fn cancel_all(&self) {}
+}
+
+/// Isochronous OUT pipe (not supported by rusb backend yet).
+#[derive(Clone, Debug)]
+pub struct RusbIsoOut;
+impl IsoOutPipe for RusbIsoOut {
+    type Cancel = RusbCancelToken;
+    async fn submit(
+        &self,
+        buf: IsoOutBuffer,
+        _timeout: core::time::Duration,
+    ) -> (IsoOutBuffer, crate::error::Result<()>) {
+        (buf, Err(UsbError::Unsupported("rusb backend does not support isochronous endpoints yet")))
+    }
+    fn cancel_all(&self) {}
 }

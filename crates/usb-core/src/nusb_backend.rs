@@ -1,9 +1,10 @@
-//! `nusb` backend (pure Rust, async).
+﻿//! `nusb` backend (pure Rust, async).
 
 use crate::backend::{
     Backend, BulkInPipe, BulkOutPipe, DeviceHandle, HotplugWatch, InterfaceHandle, InterruptInPipe,
-    InterruptOutPipe, TransferCancel,
+    InterruptOutPipe, IsoInPipe, IsoOutPipe, TransferCancel,
 };
+use crate::iso::{IsoInBuffer, IsoOutBuffer};
 use crate::control::ControlSetup;
 use crate::descriptors::{
     ConfigDescriptor, DeviceDescriptor, Dir, EndpointDescriptor, InterfaceDescriptor, TransferKind,
@@ -525,6 +526,8 @@ impl InterfaceHandle for NusbInterfaceHandle {
     type BulkOut = NusbBulkOut;
     type InterruptIn = NusbInterruptIn;
     type InterruptOut = NusbInterruptOut;
+    type IsoIn = NusbIsoIn;
+    type IsoOut = NusbIsoOut;
 
     fn number(&self) -> u8 {
         self.inner.number
@@ -576,6 +579,30 @@ impl InterfaceHandle for NusbInterfaceHandle {
         Ok(NusbInterruptOut {
             inner: Arc::new(PipeInner::new(ep, address, self.inner.disconnected.clone())),
         })
+    }
+
+    fn iso_in(
+        &self,
+        _address: u8,
+        _max_packet: u16,
+        _packets_per_urb: usize,
+    ) -> Result<Self::IsoIn> {
+        // nusb 0.2.10 does not expose isochronous endpoint queues.
+        // Keep a typed, explicit error so callers can fall back gracefully.
+        Err(UsbError::Unsupported(
+            "nusb backend does not support isochronous endpoints (nusb 0.2.x)",
+        ))
+    }
+
+    fn iso_out(
+        &self,
+        _address: u8,
+        _max_packet: u16,
+        _packets_per_urb: usize,
+    ) -> Result<Self::IsoOut> {
+        Err(UsbError::Unsupported(
+            "nusb backend does not support isochronous endpoints (nusb 0.2.x)",
+        ))
     }
 
     async fn clear_halt(&self, address: u8) -> Result<()> {
@@ -975,4 +1002,43 @@ impl HotplugWatch for NusbHotplugWatch {
             }
         }
     }
+}
+
+/// Isochronous IN pipe (unsupported on nusb 0.2.x).
+#[derive(Clone, Debug)]
+pub struct NusbIsoIn;
+
+impl IsoInPipe for NusbIsoIn {
+    type Cancel = NoopNusbIsoCancel;
+    async fn submit(
+        &self,
+        buf: IsoInBuffer,
+        _timeout: core::time::Duration,
+    ) -> (IsoInBuffer, crate::error::Result<()>) {
+        (buf, Err(UsbError::Unsupported("nusb backend does not support isochronous endpoints (nusb 0.2.x)")))
+    }
+    fn cancel_all(&self) {}
+}
+
+/// Isochronous OUT pipe (unsupported on nusb 0.2.x).
+#[derive(Clone, Debug)]
+pub struct NusbIsoOut;
+
+impl IsoOutPipe for NusbIsoOut {
+    type Cancel = NoopNusbIsoCancel;
+    async fn submit(
+        &self,
+        buf: IsoOutBuffer,
+        _timeout: core::time::Duration,
+    ) -> (IsoOutBuffer, crate::error::Result<()>) {
+        (buf, Err(UsbError::Unsupported("nusb backend does not support isochronous endpoints (nusb 0.2.x)")))
+    }
+    fn cancel_all(&self) {}
+}
+
+/// No-op cancel token for unsupported nusb ISO pipes.
+#[derive(Clone, Debug, Default)]
+pub struct NoopNusbIsoCancel;
+impl TransferCancel for NoopNusbIsoCancel {
+    fn cancel(&self) {}
 }
