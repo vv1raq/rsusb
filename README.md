@@ -26,7 +26,7 @@ rsusb/
 | Crate | Responsibility | Key deps |
 |---|---|---|
 | `usb-core` | Backend abstraction, typestate device/interface/endpoint, control builder, hotplug, iso buffers, errors | `nusb` (opt), `rusb` (opt), `tokio`/`smol` (opt), `futures-core`, `thiserror`, `bytes` |
-| `usb-drivers` | FTDI, CH34x (CH340/341/342/343), ST-Link, Saleae drivers | `usb-core` |
+| `usb-drivers` | FTDI, CH34x (CH340/341/342/343), ST-Link, Saleae Logic (FX2/fx2lafw) drivers | `usb-core` |
 | `usb-cli` | `list`/`tree`/`watch`/`decode-control`/`tui` | `clap`, `ratatui`, `crossterm`, `usb-core` |
 
 ### Feature flags (`usb-core`)
@@ -212,6 +212,49 @@ port.mpsse_command(&[0x80, 0x08, 0x0B]).await?; // example: set ADBUS low
 # Ok(()) }
 ```
 
+## Saleae Logic driver
+
+See [`crates/usb-drivers/src/saleae/mod.rs`](crates/usb-drivers/src/saleae/mod.rs).
+
+Production-ready driver for **original Saleae Logic / Logic 8 (FX2-based, PID `0x3881`)** and fx2lafw-compatible devices using the open vendor protocol.
+
+Features:
+- Open by first supported device / `DeviceId` / serial
+- Model detection (`Logic8` supported, `Logic16` explicitly unsupported)
+- Bulk IN endpoint autodiscovery (fallback `0x82`)
+- Firmware version (`CMD_GET_FW_VERSION`) and FX2 REVID (`CMD_GET_REVID_VERSION`) queries
+- Capture start (`CMD_START`) with validated sample-rate encoding (48 MHz / 30 MHz clock selection, delay bounds, 8/16-bit mode flag)
+- Raw sample streaming: `read_samples`, `read_samples_timeout`, `read_exact`
+- `stop()`/`cancel()` and configurable timeout
+- Explicit errors for unsupported variant/rate/config/malformed responses
+
+```rust
+use usb_core::Host;
+use usb_drivers::saleae::{CaptureConfig, Logic};
+
+# async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+let host = Host::new()?;
+let mut logic = Logic::open_first(&host).await?;
+
+let fw = logic.get_firmware_version().await?;
+println!("fw {}.{}", fw.major, fw.minor);
+
+logic.set_timeout(std::time::Duration::from_secs(2));
+logic.start(CaptureConfig {
+    sample_rate_hz: 24_000_000,
+    channels: 8,
+}).await?;
+
+let mut buf = [0u8; 4096];
+let n = logic.read_samples(&mut buf).await?;
+println!("captured {} bytes (8 channels per byte)", n);
+logic.stop();
+# Ok(()) }
+```
+
+Notes:
+- Logic 16 / Logic Pro devices use different protocols (including FPGA bitstream flows) and are not handled by this driver.
+
 ## CLI commands
 
 ```text
@@ -270,7 +313,7 @@ Standard GET_DESCRIPTOR (device)
 | 4. CH340 driver | handshake, baud/LCR encoding variants, read/write API, example | M | Baud formula differs by CH340G/N/K/E |
 | 5. FTDI driver | UART + MPSSE, modem/flow/latency control, status-byte stripping, multi-port FT2232/4232 (mock-tested) | M/L | Chip-type baud base differences handled (H-series + legacy) |
 | 6. ST-Link | V2/V3 endpoint selection, SWD enter/readreg, status parsing | L | Protocol versions/firmware quirks |
-| 7. Saleae | Logic8 capture start/read, Logic16 FPGA/command path | L | Logic16 needs bitstream handling |
+| 7. Saleae | Logic 8 (FX2/fx2lafw) capture/config/status, autodetect endpoint, mock-tested | M/L | Logic 16/Pro use different protocol (not implemented) |
 | 8. CLI/TUI | list/tree/watch/json, control decode, TUI polish | S/M | Scriptable first |
 | 9. Isochronous | nusb/platform iso queues, buffer ring, missed-packet policy | L | Most platform-specific part |
 | 10. CI/docs/release | clippy/fmt/doc tests, examples, semver policy | S | Doc warnings as errors |
