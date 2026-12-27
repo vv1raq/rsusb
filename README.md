@@ -26,7 +26,7 @@ rsusb/
 | Crate | Responsibility | Key deps |
 |---|---|---|
 | `usb-core` | Backend abstraction, typestate device/interface/endpoint, control builder, hotplug, iso buffers, errors | `nusb` (opt), `rusb` (opt), `tokio`/`smol` (opt), `futures-core`, `thiserror`, `bytes` |
-| `usb-drivers` | FTDI, CH340/CH341, ST-Link, Saleae drivers | `usb-core` |
+| `usb-drivers` | FTDI, CH34x (CH340/341/342/343), ST-Link, Saleae drivers | `usb-core` |
 | `usb-cli` | `list`/`tree`/`watch`/`decode-control`/`tui` | `clap`, `ratatui`, `crossterm`, `usb-core` |
 
 ### Feature flags (`usb-core`)
@@ -126,21 +126,50 @@ let n = ep_in.read(&mut buf, Duration::from_secs(1)).await?;
 # Ok(()) }
 ```
 
-## CH340 driver skeleton
+## CH34x (CH340/CH341/CH342/CH343) driver
 
 See [`crates/usb-drivers/src/ch34x/mod.rs`](crates/usb-drivers/src/ch34x/mod.rs).
 
-Flow:
-1. `Host::enumerate()` / filter by VID `0x1A86` + known PIDs.
-2. `host.open_id()` -> `UsbDevice<Open>`.
-3. `into_active()` -> set configuration (typestate transition).
-4. `claim_interface(0).activate_default()` -> `Interface<Claimed>`.
-5. Resolve typed endpoints: bulk IN `0x82`, bulk OUT `0x02` (validated against descriptor).
-6. Vendor control init (`GET_VERSION 0x5F`, init `0xA1`, modem `0xA4`).
-7. `set_config()` encodes baud/LCR via vendor requests `0x9A`.
-8. `read()`/`write()` delegate to typed bulk endpoints; cancel is exposed per endpoint.
+Production-ready WCH USB-UART driver built on `usb-core` (typestate device/interface/endpoints + vendor control).
 
-Error handling: USB errors are mapped to `Ch34xError` (`Usb` / `UnsupportedBaud` / `InitHandshake`), preserving disconnect/cancel semantics.
+Features:
+- Open by first match, by `DeviceId`, or by serial (`VID 0x1A86`, known CH34x PIDs)
+- Chip version read + variant detection (`CH340`/`CH341`/`CH342`/`CH343`) with chip-specific default clock
+- UART config: baud rate, 5/6/7/8 data bits, parity (none/odd/even/mark/space), 1/2 stop bits
+- Baud encoding with divisor calculation and tolerance check (`UnsupportedBaud` on invalid/out-of-range rates)
+- Modem control: DTR/RTS/break (`set_dtr`, `set_rts`, `set_break`, `set_modem_control`)
+- Status and flow helpers: `get_status()` (CTS/DSR/DCD/RI + line status/errors), `flush()` (wait for TEMT)
+- Bulk endpoint autodiscovery from descriptors, configurable transfer timeout
+- Typed bulk I/O (`read` / `write` / `write_all`); errors preserve USB disconnect/cancel semantics
+
+```rust
+use usb_core::Host;
+use usb_drivers::ch34x::{Ch340, DataBits, Parity, SerialConfig, StopBits};
+
+# async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+let host = Host::new()?;
+let mut uart = Ch340::open_first(&host).await?; // or: open_by_serial / open_id
+
+uart.set_timeout(std::time::Duration::from_secs(2));
+uart.set_config(SerialConfig {
+    baud: 115_200,
+    data_bits: DataBits::Eight,
+    parity: Parity::None,
+    stop_bits: StopBits::One,
+}).await?;
+uart.set_modem_control(true, true).await?; // DTR, RTS
+
+uart.write_all(b"hello\r\n").await?;
+let mut buf = [0u8; 64];
+let n = uart.read(&mut buf).await?;
+
+let (_modem, line) = uart.get_status().await?;
+if line.thre && line.temt {
+    // transmitter idle
+}
+uart.flush().await?;
+# Ok(()) }
+```
 
 ## FTDI driver
 
