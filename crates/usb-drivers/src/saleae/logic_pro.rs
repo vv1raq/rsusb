@@ -592,6 +592,21 @@ impl<B: Backend> LogicPro<B> {
         self.ep_data_in.cancel();
     }
 
+    /// Read one raw sample transfer and decode it into 16-channel samples.
+    ///
+    /// Returns `(raw_bytes, decoded_bytes)`.
+    pub async fn read_samples_decoded(
+        &self,
+        raw: &mut [u8],
+        decoded: &mut [u8],
+        channels: u16,
+    ) -> std::result::Result<(usize, usize), LogicProError> {
+        let n = self.read_samples(raw).await.map_err(LogicProError::Usb)?;
+        let mut dec = SampleDecoder::new(channels)?;
+        let m = dec.decode(&raw[..n], decoded)?;
+        Ok((n, m))
+    }
+
     async fn reseed(&mut self) -> std::result::Result<(), LogicProError> {
         self.cipher.reset();
         self.transact(&[COMMAND_RESEED, 0x24, 0x4B, 0x35, 0x8E], 0)

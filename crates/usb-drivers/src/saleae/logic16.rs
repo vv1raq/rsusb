@@ -593,6 +593,22 @@ impl<B: Backend> Logic16<B> {
         self.ep_data_in.cancel();
     }
 
+    /// Read one raw sample transfer and decode it into 16-channel samples.
+    ///
+    /// `raw` receives USB bytes, `decoded` receives little-endian `u16` samples
+    /// (32 bytes per decoded sample frame). Returns `(raw_bytes, decoded_bytes)`.
+    pub async fn read_samples_decoded(
+        &self,
+        raw: &mut [u8],
+        decoded: &mut [u8],
+        channels: u16,
+    ) -> std::result::Result<(usize, usize), Logic16Error> {
+        let n = self.read_samples(raw).await.map_err(Logic16Error::Usb)?;
+        let mut dec = SampleDecoder::new(channels)?;
+        let m = dec.decode(&raw[..n], decoded)?;
+        Ok((n, m))
+    }
+
     async fn read_fpga_register_raw(&self, address: u8) -> std::result::Result<u8, Logic16Error> {
         let reply = self
             .command(&[CMD_FPGA_READ_REGISTER, 1, address], 1)

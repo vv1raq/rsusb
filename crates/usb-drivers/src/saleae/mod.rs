@@ -40,6 +40,14 @@ pub const PID_LOGIC_8: u16 = 0x3881;
 /// Legacy Logic 16 PID (requires FX2 firmware; see [`logic16`]).
 pub const PID_LOGIC_16: u16 = 0x3883;
 
+/// Supported Saleae Logic 8 / fx2lafw-compatible PIDs for [`Logic`].
+pub const LOGIC8_SUPPORTED_PIDS: &[u16] = &[PID_LOGIC_8];
+
+/// Returns true if the PID is supported by the Logic 8 (fx2lafw) driver.
+pub fn is_logic8_pid(pid: u16) -> bool {
+    LOGIC8_SUPPORTED_PIDS.contains(&pid)
+}
+
 const CMD_GET_FW_VERSION: u8 = 0xB0;
 const CMD_START: u8 = 0xB1;
 const CMD_GET_REVID_VERSION: u8 = 0xB2;

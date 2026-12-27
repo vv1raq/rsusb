@@ -110,6 +110,78 @@ pub enum SwoMode {
     Manchester = 1,
 }
 
+/// A decoded ITM software instrumentation packet (best-effort).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItmPacket {
+    /// Stimulus port (0..=31).
+    pub port: u8,
+    /// Payload bytes (1/2/4 bytes, little-endian as transmitted).
+    pub payload: Vec<u8>,
+}
+
+/// Minimal ITM/SWO byte-stream decoder for instrumentation packets.
+#[derive(Debug, Default, Clone)]
+pub struct ItmDecoder {
+    buf: Vec<u8>,
+}
+
+impl ItmDecoder {
+    /// Push raw SWO bytes and return decoded instrumentation packets.
+    pub fn push(&mut self, data: &[u8]) -> Vec<ItmPacket> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        loop {
+            if self.buf.is_empty() {
+                break;
+            }
+            if self.buf.len() >= 5
+                && self.buf[0] == 0
+                && self.buf[1] == 0
+                && self.buf[2] == 0
+                && self.buf[3] == 0
+                && self.buf[4] == 0x80
+            {
+                self.buf.drain(..5);
+                continue;
+            }
+            let header = self.buf[0];
+            if header == 0x00 || header == 0x70 {
+                self.buf.remove(0);
+                continue;
+            }
+            let ss = header & 0b11;
+            let payload_len = match ss {
+                0b01 => 1,
+                0b10 => 2,
+                0b11 => 4,
+                _ => {
+                    self.buf.remove(0);
+                    continue;
+                }
+            };
+            // Instrumentation source packet: header bit2 == 0
+            if (header & 0b100) != 0 {
+                self.buf.remove(0);
+                continue;
+            }
+            let total = 1 + payload_len;
+            if self.buf.len() < total {
+                break;
+            }
+            let port = (header >> 3) & 0x1F;
+            let payload = self.buf[1..total].to_vec();
+            self.buf.drain(..total);
+            out.push(ItmPacket { port, payload });
+        }
+        out
+    }
+
+    /// Flush buffered incomplete bytes.
+    pub fn flush(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+}
+
 const STATUS_OK: u16 = 0x80;
 const STATUS_AP_WAIT: u16 = 0x10;
 const STATUS_AP_FAULT: u16 = 0x11;
@@ -1255,6 +1327,19 @@ impl<B: Backend> StLink<B> {
         Ok(n)
     }
 
+    /// Read available SWO bytes (best-effort): query count, then read min(available, out.len()).
+    pub async fn swo_read_available(
+        &self,
+        out: &mut [u8],
+    ) -> std::result::Result<usize, StLinkError> {
+        let avail = self.swo_trace_bytes_available().await? as usize;
+        if avail == 0 || out.is_empty() {
+            return Ok(0);
+        }
+        let len = avail.min(out.len());
+        self.swo_read(&mut out[..len]).await
+    }
+
     // -----------------------------
     // Bulk memory access
     // -----------------------------
@@ -1734,6 +1819,32 @@ mod tests {
         assert_eq!(v.vid, VID_ST);
         assert_eq!(v.stlink, 0x03);
         assert_eq!(v.jtag, 0x05);
+    }
+
+    #[test]
+    fn itm_decoder_decodes_instrumentation_packets() {
+        let mut dec = ItmDecoder::default();
+        // Port 1, 1-byte payload 0x41 ('A')
+        let pkts = dec.push(&[0x09, 0x41]);
+        assert_eq!(
+            pkts,
+            vec![ItmPacket {
+                port: 1,
+                payload: vec![0x41]
+            }]
+        );
+
+        // Port 0, 4-byte payload split across pushes
+        let mut dec2 = ItmDecoder::default();
+        assert!(dec2.push(&[0x03, 0x78]).is_empty());
+        let pkts2 = dec2.push(&[0x56, 0x34, 0x12]);
+        assert_eq!(
+            pkts2,
+            vec![ItmPacket {
+                port: 0,
+                payload: vec![0x78, 0x56, 0x34, 0x12]
+            }]
+        );
     }
 
     #[test]

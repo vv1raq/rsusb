@@ -354,6 +354,8 @@ Features:
 - Probe queries: firmware/version bytes, current mode, target voltage (ADC + millivolts)
 - Debug session control: enter/exit debug (SWD/JTAG), exit DFU, force debug, reset target, debug status
 - Core debug access: read core ID, read/write 32-bit DP/AP debug registers
+- SWD session helpers: DP/AP register access, MEM-AP CSW/TAR/DRW config, bulk memory read/write with fallback
+- SWO trace controls: start/stop, trace byte count, trace endpoint reads
 - 32-bit memory access: `read_mem32` / `write_mem32` (alignment checks, status parsing)
 - Explicit status mapping and errors (`StLinkError::{Status, Protocol, UnsupportedVariant, NoEndpoints, Usb}`)
 
@@ -382,7 +384,7 @@ st.exit_debug().await?;
 ```
 
 Notes:
-- This is a transport/core-command layer (suitable for building a higher-level debug stack). SWO streaming, bulk memory transfers, AP/DP caching, and flash programming are intentionally out of scope.
+- This is a transport/core-command layer for building a higher-level debug stack. It includes SWO/bulk-memory primitives, but not a full OpenOCD/probe-rs feature set (no full JTAG scan/IR-DR engine, ITM decode pipeline, flash algorithms, or production hardware matrix).
 
 ## CLI commands
 
@@ -441,7 +443,7 @@ Standard GET_DESCRIPTOR (device)
 | 3. Hotplug robustness | disconnect race tests, in-flight cancel on remove, id stability | M | Needs real-device soak tests |
 | 4. CH340 driver | handshake, baud/LCR encoding variants, read/write API, example | M | Baud formula differs by CH340G/N/K/E |
 | 5. FTDI driver | UART + MPSSE, modem/flow/latency control, status-byte stripping, multi-port FT2232/4232 (mock-tested) | M/L | Chip-type baud base differences handled (H-series + legacy) |
-| 6. ST-Link | V2/V2-1/V3 USB transport, mode/voltage/version, SWD/JTAG enter, DP/AP reg + 32-bit mem access (mock-tested) | L | Core command transport done; no SWO/bulk-mem/flash yet |
+| 6. ST-Link | V2/V2-1/V3 USB transport, mode/voltage/version, SWD/JTAG enter, DP/AP + bulk mem + SWO primitives (mock-tested) | L | Missing full JTAG/flash/ITM stack and hardware validation matrix |
 | 7. Saleae | Logic 8 (FX2/fx2lafw) + Logic 16 + Logic Pro 16 drivers (capture/config/status, endpoint autodetect, mock-tested) | M/L | FPGA/FX3 firmware images are supplied by caller (not bundled) |
 | 8. CLI/TUI | list/tree/watch/json, control decode, TUI polish | S/M | Scriptable first |
 | 9. Isochronous | nusb/platform iso queues, buffer ring, missed-packet policy | L | Most platform-specific part |
