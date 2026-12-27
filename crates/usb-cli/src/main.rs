@@ -161,14 +161,22 @@ async fn main() -> Result<()> {
             let st = usb_drivers::stlink::StLink::open_first(&host).await?;
             let ver = st.get_version().await?;
             let mode = st.current_mode().await?;
-            let mv = st.get_target_voltage_millivolts().await.unwrap_or(0);
+            let mv = st.get_target_voltage_millivolts().await.ok();
             let idcode = st.read_core_id().await.ok();
             if cli.json {
                 println!(
                     "{}",
                     serde_json::json!({
                         "pid": format!("0x{:04x}", st.pid()),
-                        "version": { "stlink": ver.stlink, "jtag": ver.jtag, "swim": ver.swim },
+                        "version": {
+                            "stlink": ver.stlink,
+                            "jtag": ver.jtag,
+                            "swim": ver.swim,
+                            "msd": ver.msd,
+                            "bridge": ver.bridge,
+                            "vid": format!("0x{:04x}", ver.vid),
+                            "pid": format!("0x{:04x}", ver.pid),
+                        },
                         "mode": format!("{mode:?}"),
                         "target_mv": mv,
                         "core_id": idcode.map(|v| format!("0x{v:08x}")),
@@ -177,13 +185,17 @@ async fn main() -> Result<()> {
             } else {
                 println!("ST-Link PID: 0x{:04x}", st.pid());
                 println!(
-                    "Version: stlink={} jtag={} swim={}",
-                    ver.stlink, ver.jtag, ver.swim
+                    "Version: stlink={} jtag={} swim={} msd={} bridge={} (vid=0x{:04x} pid=0x{:04x})",
+                    ver.stlink, ver.jtag, ver.swim, ver.msd, ver.bridge, ver.vid, ver.pid
                 );
                 println!("Mode: {mode:?}");
-                println!("Target voltage: {mv} mV");
-                if let Some(id) = idcode {
-                    println!("Core ID: 0x{id:08x}");
+                match mv {
+                    Some(mv) => println!("Target voltage: {mv} mV"),
+                    None => println!("Target voltage: unavailable"),
+                }
+                match idcode {
+                    Some(id) => println!("Core ID: 0x{id:08x}"),
+                    None => println!("Core ID: unavailable"),
                 }
             }
         }

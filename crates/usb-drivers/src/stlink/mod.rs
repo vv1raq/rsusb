@@ -1301,6 +1301,11 @@ impl<B: Backend> StLink<B> {
         self.read_debug_reg(DCB_DHCSR).await
     }
 
+    /// Returns `true` when the core is halted (`DHCSR.S_HALT`).
+    pub async fn core_halted(&self) -> std::result::Result<bool, StLinkError> {
+        Ok((self.debug_status().await? & (1 << 17)) != 0)
+    }
+
     /// Read JTAG IDCODEs using `DEBUG_APIV2_READ_IDCODES` (12-byte reply).
     pub async fn jtag_read_idcodes(&self) -> std::result::Result<Vec<u32>, StLinkError> {
         let mut cmd = [0u8; 16];
@@ -1979,6 +1984,22 @@ impl<B: Backend> StLink<B> {
         }
         let len = avail.min(out.len());
         self.swo_read(&mut out[..len]).await
+    }
+
+    /// Read available SWO bytes and decode complete ITM packets.
+    ///
+    /// `buf` is a scratch buffer for raw SWO bytes. Incomplete ITM frames are
+    /// kept inside `decoder` until more bytes arrive.
+    pub async fn swo_read_itm(
+        &self,
+        decoder: &mut ItmDecoder,
+        buf: &mut [u8],
+    ) -> std::result::Result<Vec<ItmPacket>, StLinkError> {
+        let n = self.swo_read_available(buf).await?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(decoder.push(&buf[..n]))
     }
 
     // -----------------------------
@@ -2740,5 +2761,53 @@ mod tests {
         assert_eq!(addr, 0x0800_0000);
         assert_eq!(len, 2048);
         assert!(r.erase_range(0x0900_0000, 4).is_none());
+    }
+
+    #[tokio::test]
+    async fn core_halted_reads_dhcsr() {
+        let (backend, id) = build_stlink_v2();
+        let host = Host::from_backend(backend);
+        let st = StLink::open_id(&host, &id).await.unwrap();
+
+        let mut dhcsr = vec![0x80, 0, 0, 0];
+        dhcsr.extend_from_slice(&((1u32 << 17) | 1u32).to_le_bytes()); // S_HALT + C_DEBUGEN
+        st.ep_in.mock_pipe().push(dhcsr);
+        assert!(st.core_halted().await.unwrap());
+        let writes = st.ep_out.mock_pipe().writes();
+        assert_eq!(writes[0][1], DEBUG_APIV2_READDEBUGREG);
+        assert_eq!(&writes[0][2..6], &DCB_DHCSR.to_le_bytes());
+    }
+
+    #[tokio::test]
+    async fn swo_read_itm_decodes_packets() {
+        let (backend, id) = build_stlink_v3();
+        let host = Host::from_backend(backend);
+        let st = StLink::open_id(&host, &id).await.unwrap();
+
+        st.ep_in
+            .mock_pipe()
+            .push(vec![0x30, 0x00, 0x83, 0x04, 0x4E, 0x37]);
+        st.ep_in
+            .mock_pipe()
+            .push(vec![3, 7, 12, 5, 1, 0, 0, 0, 0x83, 0x04, 0x4E, 0x37]);
+        st.ep_in.mock_pipe().push(vec![0x80]); // start
+        st.swo_start(2_000_000, SwoMode::Uart).await.unwrap();
+
+        st.ep_in.mock_pipe().push(vec![0x02, 0x00]); // trace byte count = 2
+        st.ep_trace
+            .as_ref()
+            .unwrap()
+            .mock_pipe()
+            .push(vec![0x09, 0x41]); // ITM port 1, 'A'
+        let mut dec = ItmDecoder::default();
+        let mut scratch = [0u8; 64];
+        let pkts = st.swo_read_itm(&mut dec, &mut scratch).await.unwrap();
+        assert_eq!(
+            pkts,
+            vec![ItmPacket {
+                port: 1,
+                payload: vec![0x41]
+            }]
+        );
     }
 }

@@ -345,18 +345,18 @@ Notes:
 
 See [`crates/usb-drivers/src/stlink/mod.rs`](crates/usb-drivers/src/stlink/mod.rs).
 
-Production-ready USB transport/core command driver for **ST-Link V2 / V2-1 / V3** debug probes (VID `0x0483`, supported debug PIDs).
+USB transport/debug-primitives driver for **ST-Link V2 / V2-1 / V3** probes (ST VID `0x0483`, supported debug PIDs). The implementation follows the OpenOCD ST-Link protocol for API v2/v3 probes (V1 is not supported).
 
 Features:
 - Open by first supported probe / `DeviceId` / serial
-- PID-aware endpoint selection (V2 vs V2-1/V3 layouts) with descriptor autodiscovery fallback
-- Probe queries: firmware/version bytes, current mode, target voltage (ADC + millivolts)
-- Debug session control: enter/exit debug (SWD/JTAG), exit DFU, force debug, reset target, debug status
-- Core debug access: read core ID, read/write 32-bit DP/AP debug registers
-- SWD session helpers: DP/AP register access, MEM-AP CSW/TAR/DRW config, bulk memory read/write with fallback
-- SWO trace controls: start/stop, trace byte count, trace endpoint reads
-- 32-bit memory access: `read_mem32` / `write_mem32` (alignment checks, status parsing)
-- Explicit status mapping and errors (`StLinkError::{Status, Protocol, UnsupportedVariant, NoEndpoints, Usb}`)
+- PID-aware endpoint selection (V2 vs V2-1/V3 layouts) with descriptor autodiscovery fallback; optional trace endpoint
+- Probe queries: `GET_VERSION`/`GET_VERSION_EX` (cached), mode, target voltage (OpenOCD formula)
+- Debug session control: enter SWD/JTAG, exit debug, exit DFU, reset, halt/run/step (DHCSR)
+- Core/debug access: core ID (`READ_IDCODES`), read/write 32-bit debug registers (`READ/WRITEDEBUGREG`, 32-bit addr)
+- SWD/DP/AP: DAP register access (`READ/WRITE_DAP_REG`), DP SELECT/CTRL/STAT helpers, AP init/close, MEM-AP CSW/TAR/DRW helpers
+- Memory access: 8/16/32-bit bulk commands with AP/CSW fields and `GETLASTRWSTATUS(2)`, plus MEM-AP fallback for aligned 32-bit access on unsupported bulk commands
+- SWO: start/stop (`START/STOP_TRACE_RX`), trace byte count (`GET_TRACE_NB`), trace bulk reads; ITM packet decoder helper
+- Explicit status mapping (`u8` status codes) and typed errors (`StLinkError::{Status, Protocol, UnsupportedVariant, NoEndpoints, Usb}`)
 
 ```rust
 use usb_core::Host;
@@ -368,12 +368,14 @@ let mut st = StLink::open_first(&host).await?;
 st.set_timeout(std::time::Duration::from_secs(1));
 
 let ver = st.get_version().await?;
-let mv = st.get_target_voltage_millivolts().await?;
-println!("stlink v{}, jtag {}, target {} mV", ver.stlink, ver.jtag, mv);
+println!(
+    "stlink v{} jtag={} swim={} msd={} pid=0x{:04x}",
+    ver.stlink, ver.jtag, ver.swim, ver.msd, ver.pid
+);
 
 st.enter_debug(DebugMode::Swd).await?;
 let core_id = st.read_core_id().await?;
-let dhcsr = st.read_debug_reg(0xE000_EDF0).await?; // example addr usage via debug reg API
+let dhcsr = st.read_debug_reg(0xE000_EDF0).await?; // DHCSR
 let _ = (core_id, dhcsr);
 
 let word = st.read_mem32(0x2000_0000).await?;
@@ -444,7 +446,7 @@ Standard GET_DESCRIPTOR (device)
 | 3. Hotplug robustness | disconnect race tests, in-flight cancel on remove, id stability | M | Needs real-device soak tests |
 | 4. CH340 driver | handshake, baud/LCR encoding variants, read/write API, example | M | Baud formula differs by CH340G/N/K/E |
 | 5. FTDI driver | UART + MPSSE, modem/flow/latency control, status-byte stripping, multi-port FT2232/4232 (mock-tested) | M/L | Chip-type baud base differences handled (H-series + legacy) |
-| 6. ST-Link | V2/V2-1/V3 USB transport, mode/voltage/version, SWD/JTAG enter, DP/AP + bulk mem + SWO primitives (mock-tested) | L | Missing full JTAG/flash/ITM stack and hardware validation matrix |
+| 6. ST-Link | V2/V2-1/V3 USB transport (OpenOCD-compatible APIv2/v3), version/mode/voltage, SWD/JTAG debug, DP/AP/DHCSR, bulk mem + SWO primitives (mock-tested) | L | Missing full flash algorithms, JTAG scan chain, and hardware validation matrix |
 | 7. Saleae | Logic 8 (FX2/fx2lafw) + Logic 16 + Logic Pro 16 drivers (capture/config/status, endpoint autodetect, mock-tested) | M/L | FPGA/FX3 firmware images are supplied by caller (not bundled) |
 | 8. CLI/TUI | list/tree/watch/json, control decode, TUI polish | S/M | Scriptable first |
 | 9. Isochronous | core ISO traits/buffers, endpoint API, ring resubmission, missed-packet policy | L | Core+mock done; nusb 0.2.x lacks ISO queue API (returns `Unsupported`), rusb ISO pending |
