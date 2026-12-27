@@ -11,7 +11,7 @@
 //!   future requests backend cancellation.
 //! - **No panics**: library code returns [`Result`].
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
@@ -51,7 +51,10 @@ pub use descriptors::{
     ConfigDescriptor, DeviceDescriptor, EndpointDescriptor, InterfaceDescriptor,
 };
 pub use device::{DeviceId, DeviceInfo, Speed, UsbDevice};
-pub use endpoint::{Bulk, Endpoint, EndpointAddr, In, Interrupt, Isochronous, Out};
+pub use endpoint::{
+    Bulk, Endpoint, EndpointAddr, In, Interrupt, IsoInCompletion, IsoInStream, IsoInStreamConfig,
+    IsoOutCompletion, IsoOutStreamConfig, Isochronous, Out,
+};
 pub use error::{Result, UsbError};
 pub use hotplug::{DeviceFilter, HotplugEvent};
 pub use interface::Interface;
