@@ -54,8 +54,6 @@ const SIO_SET_FLOW_CTRL: u8 = 0x02;
 const SIO_SET_BAUD_RATE: u8 = 0x03;
 const SIO_SET_DATA: u8 = 0x04;
 const SIO_POLL_MODEM_STATUS: u8 = 0x05;
-const SIO_SET_EVENT_CHAR: u8 = 0x06;
-const SIO_SET_ERROR_CHAR: u8 = 0x07;
 const SIO_SET_LATENCY_TIMER: u8 = 0x09;
 const SIO_SET_BITMODE: u8 = 0x0B;
 
@@ -433,7 +431,7 @@ impl<B: Backend> FtdiPort<B> {
         let ep_in = iface.bulk_in(in_addr)?;
         let ep_out = iface.bulk_out(out_addr)?;
 
-        let mut this = Self {
+        let this = Self {
             _dev: dev,
             _iface: iface,
             ep_in,
@@ -509,7 +507,7 @@ impl<B: Backend> FtdiPort<B> {
         self.vendor_out(SIO_SET_BAUD_RATE, encoded.value, encoded.index(self.port))
             .await?;
 
-        let mut value: u16 = u16::from(cfg.data_bits & 0x0ff);
+        let mut value: u16 = u16::from(cfg.data_bits & 0x0F);
         value |= match cfg.parity {
             FtdiParity::None => 0x0000,
             FtdiParity::Odd => 0x0100,
@@ -532,8 +530,10 @@ impl<B: Backend> FtdiPort<B> {
 
     /// Convenience: set only baud rate, keeping 8N1 defaults for line params.
     pub async fn set_baud(&self, baud: u32) -> std::result::Result<(), FtdiError> {
-        let mut cfg = UartConfig::default();
-        cfg.baud = baud;
+        let cfg = UartConfig {
+            baud,
+            ..Default::default()
+        };
         self.configure_uart(cfg).await
     }
 
@@ -891,7 +891,7 @@ fn encode_baud_h_type(baud: u32) -> std::result::Result<EncodedBaud, FtdiError> 
     // divisor = BASE / baud in units of 1/8.
     let div8 = ((BASE as u64) * 8 + (baud as u64) / 2) / (baud as u64);
     // Minimum divisor is 2 (i.e. 0.25?) per FTDI docs; practically 8 means 1.0.
-    if div8 < 8 || div8 > (0x1FFFFu64 * 8) {
+    if !(8..=(0x1FFFFu64 * 8)).contains(&div8) {
         return Err(FtdiError::UnsupportedBaud(baud));
     }
     let int_div = (div8 / 8) as u32;
@@ -934,7 +934,7 @@ fn encode_baud_legacy(baud: u32) -> std::result::Result<EncodedBaud, FtdiError> 
         }); // special divisor 1
     }
     let div8 = ((BASE as u64) * 8 + (baud as u64) / 2) / (baud as u64);
-    if div8 < 8 || div8 > 0x1FFFFu64 * 8 {
+    if !(8..=0x1FFFFu64 * 8).contains(&div8) {
         return Err(FtdiError::UnsupportedBaud(baud));
     }
     let int_div = (div8 / 8) as u32;
