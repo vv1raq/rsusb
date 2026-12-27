@@ -596,7 +596,7 @@ fn ensure_ep(desc: &InterfaceDescriptor, addr: u8, kind: TransferKind, dir: Dir)
 }
 
 struct PipeState {
-    queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<std::result::Result<Vec<u8>, UsbError>>,
     notify: Arc<Notify>,
     cancel: watch::Sender<u64>,
 }
@@ -638,10 +638,15 @@ async fn submit_in(
         }
         let notify = {
             let mut st = state.lock().expect("mock mutex poisoned");
-            if let Some(data) = st.queue.pop_front() {
-                let n = data.len().min(buf.len());
-                buf[..n].copy_from_slice(&data[..n]);
-                return (buf, Ok(n));
+            if let Some(item) = st.queue.pop_front() {
+                match item {
+                    Ok(data) => {
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        return (buf, Ok(n));
+                    }
+                    Err(e) => return (buf, Err(e)),
+                }
             }
             st.notify.clone()
         };
@@ -669,7 +674,14 @@ impl MockBulkInPipe {
     /// Push data that the next read will return.
     pub fn push(&self, data: impl Into<Vec<u8>>) {
         let mut st = self.state.lock().expect("mock mutex poisoned");
-        st.queue.push_back(data.into());
+        st.queue.push_back(Ok(data.into()));
+        st.notify.notify_one();
+    }
+
+    /// Push an error to be returned by the next IN transfer.
+    pub fn push_error(&self, err: UsbError) {
+        let mut st = self.state.lock().expect("mock mutex poisoned");
+        st.queue.push_back(Err(err));
         st.notify.notify_one();
     }
 }
