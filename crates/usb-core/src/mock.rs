@@ -11,21 +11,66 @@ use crate::error::{Result, UsbError};
 use crate::hotplug::{DeviceFilter, HotplugEvent};
 use crate::iso::{IsoInBuffer, IsoOutBuffer, IsoPacketStatus};
 use core::time::Duration;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 
 /// A mock backend.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct MockBackend {
     state: Arc<Mutex<MockState>>,
 }
 
-#[derive(Default)]
+impl Default for MockBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct MockDeviceEntry {
+    info: DeviceInfo,
+    runtime: Arc<Mutex<MockDeviceRuntime>>,
+}
+
 struct MockState {
-    devices: Vec<MockDevice>,
+    devices: Vec<MockDeviceEntry>,
+    /// Last known info for every device ever added, used to filter `Left` events.
+    history: HashMap<DeviceId, DeviceInfo>,
     next_key: u64,
     hotplug_tx: Option<broadcast::Sender<HotplugEvent>>,
+}
+
+struct MockDeviceShared {
+    disconnected: AtomicBool,
+    disconnected_tx: watch::Sender<bool>,
+}
+
+impl MockDeviceShared {
+    fn new() -> Self {
+        let (disconnected_tx, _) = watch::channel(false);
+        Self {
+            disconnected: AtomicBool::new(false),
+            disconnected_tx,
+        }
+    }
+
+    fn disconnect(&self) {
+        self.disconnected.store(true, Ordering::SeqCst);
+        let _ = self.disconnected_tx.send(true);
+    }
+
+    fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::SeqCst)
+    }
+}
+
+async fn wait_disconnected(shared: &MockDeviceShared) {
+    if shared.is_disconnected() {
+        return;
+    }
+    let mut rx = shared.disconnected_tx.subscribe();
+    let _ = rx.wait_for(|disconnected| *disconnected).await;
 }
 
 impl MockBackend {
@@ -35,6 +80,7 @@ impl MockBackend {
         Self {
             state: Arc::new(Mutex::new(MockState {
                 devices: Vec::new(),
+                history: HashMap::new(),
                 next_key: 1,
                 hotplug_tx: Some(tx),
             })),
@@ -51,18 +97,42 @@ impl MockBackend {
         device.info.id.address = key as u8;
         let id = device.info.id.clone();
         let info = device.info.clone();
-        st.devices.push(device);
-        if let Some(tx) = &st.hotplug_tx {
+        let runtime = Arc::new(Mutex::new(MockDeviceRuntime {
+            info: info.clone(),
+            descriptor: device.descriptor,
+            active_config: device.active_config,
+            control_in_responses: device.control_in_responses,
+            control_out_log: Vec::new(),
+            shared: Arc::new(MockDeviceShared::new()),
+        }));
+        st.history.insert(id.clone(), info.clone());
+        st.devices.push(MockDeviceEntry { info: info.clone(), runtime });
+        let tx = st.hotplug_tx.clone();
+        drop(st);
+        if let Some(tx) = tx {
             let _ = tx.send(HotplugEvent::Arrived(info));
         }
         id
     }
 
-    /// Remove a device and emit a `Left` event.
+    /// Remove a device and emit a `Left` event if it was present.
+    ///
+    /// Open device handles observe [`UsbError::Disconnected`] and pending
+    /// transfers are woken up.
     pub fn remove_device(&self, id: &DeviceId) {
-        let mut st = self.state.lock().expect("mock mutex poisoned");
-        st.devices.retain(|d| &d.info.id != id);
-        if let Some(tx) = &st.hotplug_tx {
+        let tx = {
+            let mut st = self.state.lock().expect("mock mutex poisoned");
+            let Some(pos) = st.devices.iter().position(|d| &d.info.id == id) else {
+                return;
+            };
+            let entry = st.devices.remove(pos);
+            {
+                let runtime = entry.runtime.lock().expect("mock mutex poisoned");
+                runtime.shared.disconnect();
+            }
+            st.hotplug_tx.clone()
+        };
+        if let Some(tx) = tx {
             let _ = tx.send(HotplugEvent::Left(id.clone()));
         }
     }
@@ -78,29 +148,26 @@ impl Backend for MockBackend {
     }
 
     async fn open(&self, id: &DeviceId) -> Result<Self::Device> {
-        let st = self.state.lock().expect("mock mutex poisoned");
-        let dev = st
-            .devices
-            .iter()
-            .find(|d| &d.info.id == id)
-            .cloned()
-            .ok_or(UsbError::NotFound("mock device id"))?;
-        let cached_id = dev.info.id.clone();
-        let cached_desc = dev.descriptor.clone();
-        let cached_info = dev.info.clone();
+        let (runtime, info, descriptor) = {
+            let st = self.state.lock().expect("mock mutex poisoned");
+            let entry = st
+                .devices
+                .iter()
+                .find(|d| &d.info.id == id)
+                .ok_or(UsbError::NotFound("mock device id"))?;
+            let runtime = entry.runtime.clone();
+            let descriptor = runtime
+                .lock()
+                .expect("mock mutex poisoned")
+                .descriptor
+                .clone();
+            (runtime, entry.info.clone(), descriptor)
+        };
         Ok(MockDeviceHandle {
-            backend: self.clone(),
-            inner: Arc::new(Mutex::new(MockDeviceRuntime {
-                info: dev.info,
-                descriptor: dev.descriptor,
-                active_config: dev.active_config,
-                control_in_responses: dev.control_in_responses,
-                control_out_log: Vec::new(),
-                disconnected: false,
-            })),
-            cached_id,
-            cached_desc,
-            cached_info,
+            inner: runtime,
+            cached_id: info.id.clone(),
+            cached_desc: descriptor,
+            cached_info: info,
         })
     }
 
@@ -112,7 +179,11 @@ impl Backend for MockBackend {
                 .ok_or(UsbError::Unsupported("hotplug not available"))?
                 .subscribe()
         };
-        Ok(MockHotplugWatch { rx, filters })
+        Ok(MockHotplugWatch {
+            rx,
+            filters,
+            state: self.state.clone(),
+        })
     }
 }
 
@@ -171,19 +242,16 @@ impl MockDevice {
 
 struct MockDeviceRuntime {
     info: DeviceInfo,
-    #[allow(dead_code)]
     descriptor: DeviceDescriptor,
     active_config: u8,
     control_in_responses: VecDeque<Vec<u8>>,
     control_out_log: Vec<(ControlSetup, Vec<u8>)>,
-    disconnected: bool,
+    shared: Arc<MockDeviceShared>,
 }
 
 /// Open mock device handle.
 #[derive(Clone)]
 pub struct MockDeviceHandle {
-    #[allow(dead_code)]
-    backend: MockBackend,
     inner: Arc<Mutex<MockDeviceRuntime>>,
     cached_id: DeviceId,
     cached_desc: DeviceDescriptor,
@@ -208,7 +276,7 @@ impl DeviceHandle for MockDeviceHandle {
 
     async fn active_configuration(&self) -> Result<u8> {
         let st = self.inner.lock().expect("mock mutex poisoned");
-        if st.disconnected {
+        if st.shared.is_disconnected() {
             return Err(UsbError::Disconnected);
         }
         Ok(st.active_config)
@@ -216,8 +284,16 @@ impl DeviceHandle for MockDeviceHandle {
 
     async fn set_configuration(&self, configuration: u8) -> Result<()> {
         let mut st = self.inner.lock().expect("mock mutex poisoned");
-        if st.disconnected {
+        if st.shared.is_disconnected() {
             return Err(UsbError::Disconnected);
+        }
+        if !st
+            .info
+            .configs
+            .iter()
+            .any(|c| c.configuration_value == configuration)
+        {
+            return Err(UsbError::NoConfiguration(configuration));
         }
         st.active_config = configuration;
         Ok(())
@@ -225,7 +301,7 @@ impl DeviceHandle for MockDeviceHandle {
 
     async fn claim_interface(&self, interface: u8, alt_setting: u8) -> Result<Self::Interface> {
         let st = self.inner.lock().expect("mock mutex poisoned");
-        if st.disconnected {
+        if st.shared.is_disconnected() {
             return Err(UsbError::Disconnected);
         }
         let cfg = st
@@ -243,24 +319,31 @@ impl DeviceHandle for MockDeviceHandle {
                 iface: interface,
                 alt: alt_setting,
             })?;
+        let shared = st.shared.clone();
         drop(st);
         Ok(MockInterfaceHandle {
             number: interface,
-            alt: alt_setting,
+            alt: Mutex::new(alt_setting),
             desc,
             device: self.inner.clone(),
-            released: Arc::new(Mutex::new(false)),
+            shared,
         })
     }
 
-    async fn control_in(&self, _setup: ControlSetup, _timeout: Duration) -> Result<Vec<u8>> {
+    async fn control_in(&self, setup: ControlSetup, _timeout: Duration) -> Result<Vec<u8>> {
         let mut st = self.inner.lock().expect("mock mutex poisoned");
-        if st.disconnected {
+        if st.shared.is_disconnected() {
             return Err(UsbError::Disconnected);
         }
-        st.control_in_responses
+        if setup.length == 0 {
+            return Ok(Vec::new());
+        }
+        let mut response = st
+            .control_in_responses
             .pop_front()
-            .ok_or_else(|| UsbError::Protocol("mock has no queued control-in response".into()))
+            .ok_or_else(|| UsbError::Protocol("mock has no queued control-in response".into()))?;
+        response.truncate(usize::from(setup.length));
+        Ok(response)
     }
 
     async fn control_out(
@@ -270,7 +353,7 @@ impl DeviceHandle for MockDeviceHandle {
         _timeout: Duration,
     ) -> Result<usize> {
         let mut st = self.inner.lock().expect("mock mutex poisoned");
-        if st.disconnected {
+        if st.shared.is_disconnected() {
             return Err(UsbError::Disconnected);
         }
         st.control_out_log.push((setup, data.to_vec()));
@@ -281,11 +364,82 @@ impl DeviceHandle for MockDeviceHandle {
 /// Open mock interface handle.
 pub struct MockInterfaceHandle {
     number: u8,
-    alt: u8,
-    desc: InterfaceDescriptor,
+    alt: Mutex<u8>,
     #[allow(dead_code)]
+    desc: InterfaceDescriptor,
     device: Arc<Mutex<MockDeviceRuntime>>,
-    released: Arc<Mutex<bool>>,
+    shared: Arc<MockDeviceShared>,
+}
+
+impl MockInterfaceHandle {
+    fn current_descriptor(&self) -> Result<InterfaceDescriptor> {
+        let st = self.device.lock().expect("mock mutex poisoned");
+        if st.shared.is_disconnected() {
+            return Err(UsbError::Disconnected);
+        }
+        let cfg = st
+            .info
+            .configs
+            .iter()
+            .find(|c| c.configuration_value == st.active_config)
+            .ok_or(UsbError::NoConfiguration(st.active_config))?;
+        let alt = *self.alt.lock().expect("mock mutex poisoned");
+        cfg.interfaces
+            .iter()
+            .find(|i| i.number == self.number && i.alt_setting == alt)
+            .cloned()
+            .ok_or(UsbError::NoInterface {
+                iface: self.number,
+                alt,
+            })
+    }
+
+    fn endpoint_desc(&self, address: u8, kind: TransferKind, dir: Dir) -> Result<()> {
+        let desc = self.current_descriptor()?;
+        ensure_ep(&desc, address, kind, dir)
+    }
+
+    fn new_bulk_in(&self, address: u8) -> Result<MockBulkInPipe> {
+        Ok(MockBulkInPipe {
+            addr: address,
+            state: Arc::new(Mutex::new(PipeState::new())),
+            shared: self.shared.clone(),
+        })
+    }
+    fn new_bulk_out(&self, address: u8) -> Result<MockBulkOutPipe> {
+        Ok(MockBulkOutPipe {
+            addr: address,
+            log: Arc::new(Mutex::new(Vec::new())),
+            shared: self.shared.clone(),
+        })
+    }
+    fn new_interrupt_in(&self, address: u8) -> Result<MockInterruptInPipe> {
+        Ok(MockInterruptInPipe {
+            addr: address,
+            state: Arc::new(Mutex::new(PipeState::new())),
+            shared: self.shared.clone(),
+        })
+    }
+    fn new_interrupt_out(&self, address: u8) -> Result<MockInterruptOutPipe> {
+        Ok(MockInterruptOutPipe {
+            addr: address,
+            shared: self.shared.clone(),
+        })
+    }
+    fn new_iso_in(&self, address: u8) -> Result<MockIsoInPipe> {
+        Ok(MockIsoInPipe {
+            addr: address,
+            state: Arc::new(Mutex::new(IsoInPipeState::new())),
+            shared: self.shared.clone(),
+        })
+    }
+    fn new_iso_out(&self, address: u8) -> Result<MockIsoOutPipe> {
+        Ok(MockIsoOutPipe {
+            addr: address,
+            state: Arc::new(Mutex::new(IsoOutPipeState::new())),
+            shared: self.shared.clone(),
+        })
+    }
 }
 
 impl InterfaceHandle for MockInterfaceHandle {
@@ -301,24 +455,24 @@ impl InterfaceHandle for MockInterfaceHandle {
         self.number
     }
     fn alt_setting(&self) -> u8 {
-        self.alt
+        *self.alt.lock().expect("mock mutex poisoned")
     }
 
     fn bulk_in(&self, address: u8, _max_packet: u16) -> Result<Self::BulkIn> {
-        ensure_ep(&self.desc, address, TransferKind::Bulk, Dir::In)?;
-        Ok(MockBulkInPipe::new(address))
+        self.endpoint_desc(address, TransferKind::Bulk, Dir::In)?;
+        self.new_bulk_in(address)
     }
     fn bulk_out(&self, address: u8, _max_packet: u16) -> Result<Self::BulkOut> {
-        ensure_ep(&self.desc, address, TransferKind::Bulk, Dir::Out)?;
-        Ok(MockBulkOutPipe::new(address))
+        self.endpoint_desc(address, TransferKind::Bulk, Dir::Out)?;
+        self.new_bulk_out(address)
     }
     fn interrupt_in(&self, address: u8, _max_packet: u16) -> Result<Self::InterruptIn> {
-        ensure_ep(&self.desc, address, TransferKind::Interrupt, Dir::In)?;
-        Ok(MockInterruptInPipe::new(address))
+        self.endpoint_desc(address, TransferKind::Interrupt, Dir::In)?;
+        self.new_interrupt_in(address)
     }
     fn interrupt_out(&self, address: u8, _max_packet: u16) -> Result<Self::InterruptOut> {
-        ensure_ep(&self.desc, address, TransferKind::Interrupt, Dir::Out)?;
-        Ok(MockInterruptOutPipe::new(address))
+        self.endpoint_desc(address, TransferKind::Interrupt, Dir::Out)?;
+        self.new_interrupt_out(address)
     }
     fn iso_in(
         &self,
@@ -326,8 +480,8 @@ impl InterfaceHandle for MockInterfaceHandle {
         _max_packet: u16,
         _packets_per_urb: usize,
     ) -> Result<Self::IsoIn> {
-        ensure_ep(&self.desc, address, TransferKind::Isochronous, Dir::In)?;
-        Ok(MockIsoInPipe::new(address))
+        self.endpoint_desc(address, TransferKind::Isochronous, Dir::In)?;
+        self.new_iso_in(address)
     }
     fn iso_out(
         &self,
@@ -335,19 +489,46 @@ impl InterfaceHandle for MockInterfaceHandle {
         _max_packet: u16,
         _packets_per_urb: usize,
     ) -> Result<Self::IsoOut> {
-        ensure_ep(&self.desc, address, TransferKind::Isochronous, Dir::Out)?;
-        Ok(MockIsoOutPipe::new(address))
+        self.endpoint_desc(address, TransferKind::Isochronous, Dir::Out)?;
+        self.new_iso_out(address)
     }
 
-    async fn clear_halt(&self, _address: u8) -> Result<()> {
+    async fn clear_halt(&self, address: u8) -> Result<()> {
+        let desc = self.current_descriptor()?;
+        if desc.endpoints.iter().any(|e| e.address == address) {
+            Ok(())
+        } else {
+            Err(UsbError::NoEndpoint { addr: address })
+        }
+    }
+
+    async fn set_alt_setting(&self, alt: u8) -> Result<()> {
+        let st = self.device.lock().expect("mock mutex poisoned");
+        if st.shared.is_disconnected() {
+            return Err(UsbError::Disconnected);
+        }
+        let cfg = st
+            .info
+            .configs
+            .iter()
+            .find(|c| c.configuration_value == st.active_config)
+            .ok_or(UsbError::NoConfiguration(st.active_config))?;
+        if !cfg
+            .interfaces
+            .iter()
+            .any(|i| i.number == self.number && i.alt_setting == alt)
+        {
+            return Err(UsbError::NoInterface {
+                iface: self.number,
+                alt,
+            });
+        }
+        drop(st);
+        *self.alt.lock().expect("mock mutex poisoned") = alt;
         Ok(())
     }
-    async fn set_alt_setting(&self, _alt: u8) -> Result<()> {
-        Ok(())
-    }
-    fn release(&self) {
-        *self.released.lock().expect("mock mutex poisoned") = true;
-    }
+
+    fn release(&self) {}
 }
 
 fn ensure_ep(desc: &InterfaceDescriptor, addr: u8, kind: TransferKind, dir: Dir) -> Result<()> {
@@ -360,27 +541,71 @@ fn ensure_ep(desc: &InterfaceDescriptor, addr: u8, kind: TransferKind, dir: Dir)
 
 struct PipeState {
     queue: VecDeque<Vec<u8>>,
-    cancelled: bool,
     notify: Arc<Notify>,
+    cancel: watch::Sender<u64>,
+}
+
+impl PipeState {
+    fn new() -> Self {
+        let (cancel, _) = watch::channel(0u64);
+        Self {
+            queue: VecDeque::new(),
+            notify: Arc::new(Notify::new()),
+            cancel,
+        }
+    }
+
+    fn cancel(&self) {
+        let next = self.cancel.borrow().wrapping_add(1);
+        let _ = self.cancel.send(next);
+    }
+}
+
+async fn submit_in(
+    mut buf: Vec<u8>,
+    timeout: Duration,
+    state: &Mutex<PipeState>,
+    shared: &MockDeviceShared,
+) -> (Vec<u8>, Result<usize>) {
+    if buf.is_empty() {
+        return (buf, Ok(0));
+    }
+    let mut cancel = state.lock().expect("mock mutex poisoned").cancel.subscribe();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if shared.is_disconnected() {
+            return (buf, Err(UsbError::Disconnected));
+        }
+        let notify = {
+            let mut st = state.lock().expect("mock mutex poisoned");
+            if let Some(data) = st.queue.pop_front() {
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                return (buf, Ok(n));
+            }
+            st.notify.clone()
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => return (buf, Err(UsbError::Cancelled)),
+            _ = wait_disconnected(shared) => return (buf, Err(UsbError::Disconnected)),
+            _ = tokio::time::sleep_until(deadline) => {
+                return (buf, Err(UsbError::Timeout(timeout)));
+            }
+            _ = notify.notified() => {}
+        }
+    }
 }
 
 /// Mock bulk IN pipe. Feed data with [`MockBulkInPipe::push`].
 #[derive(Clone)]
 pub struct MockBulkInPipe {
+    #[allow(dead_code)]
     addr: u8,
     state: Arc<Mutex<PipeState>>,
+    shared: Arc<MockDeviceShared>,
 }
 impl MockBulkInPipe {
-    fn new(addr: u8) -> Self {
-        Self {
-            addr,
-            state: Arc::new(Mutex::new(PipeState {
-                queue: VecDeque::new(),
-                cancelled: false,
-                notify: Arc::new(Notify::new()),
-            })),
-        }
-    }
     /// Push data that the next read will return.
     pub fn push(&self, data: impl Into<Vec<u8>>) {
         let mut st = self.state.lock().expect("mock mutex poisoned");
@@ -389,29 +614,12 @@ impl MockBulkInPipe {
     }
 }
 impl BulkInPipe for MockBulkInPipe {
-    type Cancel = crate::backend::NoopCancel;
-    async fn submit(&self, mut buf: Vec<u8>, _timeout: Duration) -> (Vec<u8>, Result<usize>) {
-        loop {
-            let notify = {
-                let mut st = self.state.lock().expect("mock mutex poisoned");
-                if st.cancelled {
-                    return (buf, Err(UsbError::Cancelled));
-                }
-                if let Some(data) = st.queue.pop_front() {
-                    let n = data.len().min(buf.len());
-                    buf[..n].copy_from_slice(&data[..n]);
-                    return (buf, Ok(n));
-                }
-                st.notify.clone()
-            };
-            notify.notified().await;
-        }
+    type Cancel = NoopCancel;
+    async fn submit(&self, buf: Vec<u8>, timeout: Duration) -> (Vec<u8>, Result<usize>) {
+        submit_in(buf, timeout, &self.state, &self.shared).await
     }
     fn cancel_all(&self) {
-        let mut st = self.state.lock().expect("mock mutex poisoned");
-        st.cancelled = true;
-        st.notify.notify_waiters();
-        let _ = self.addr;
+        self.state.lock().expect("mock mutex poisoned").cancel();
     }
 }
 
@@ -421,26 +629,19 @@ pub struct MockBulkOutPipe {
     #[allow(dead_code)]
     addr: u8,
     log: Arc<Mutex<Vec<Vec<u8>>>>,
-    cancelled: Arc<Mutex<bool>>,
+    shared: Arc<MockDeviceShared>,
 }
 impl MockBulkOutPipe {
-    fn new(addr: u8) -> Self {
-        Self {
-            addr,
-            log: Arc::new(Mutex::new(Vec::new())),
-            cancelled: Arc::new(Mutex::new(false)),
-        }
-    }
     /// Inspect written payloads.
     pub fn writes(&self) -> Vec<Vec<u8>> {
         self.log.lock().expect("mock mutex poisoned").clone()
     }
 }
 impl BulkOutPipe for MockBulkOutPipe {
-    type Cancel = crate::backend::NoopCancel;
+    type Cancel = NoopCancel;
     async fn submit(&self, buf: Vec<u8>, _timeout: Duration) -> (Vec<u8>, Result<usize>) {
-        if *self.cancelled.lock().expect("mock mutex poisoned") {
-            return (buf, Err(UsbError::Cancelled));
+        if self.shared.is_disconnected() {
+            return (buf, Err(UsbError::Disconnected));
         }
         let n = buf.len();
         self.log
@@ -449,87 +650,51 @@ impl BulkOutPipe for MockBulkOutPipe {
             .push(buf.clone());
         (buf, Ok(n))
     }
-    fn cancel_all(&self) {
-        *self.cancelled.lock().expect("mock mutex poisoned") = true;
-    }
+    fn cancel_all(&self) {}
 }
 
 /// Mock interrupt IN pipe.
 #[derive(Clone)]
 pub struct MockInterruptInPipe {
-    _addr: u8,
+    #[allow(dead_code)]
+    addr: u8,
     state: Arc<Mutex<PipeState>>,
-}
-impl MockInterruptInPipe {
-    fn new(addr: u8) -> Self {
-        Self {
-            _addr: addr,
-            state: Arc::new(Mutex::new(PipeState {
-                queue: VecDeque::new(),
-                cancelled: false,
-                notify: Arc::new(Notify::new()),
-            })),
-        }
-    }
+    shared: Arc<MockDeviceShared>,
 }
 impl InterruptInPipe for MockInterruptInPipe {
-    type Cancel = crate::backend::NoopCancel;
-    async fn submit(&self, mut buf: Vec<u8>, _timeout: Duration) -> (Vec<u8>, Result<usize>) {
-        loop {
-            let notify = {
-                let mut st = self.state.lock().expect("mock mutex poisoned");
-                if st.cancelled {
-                    return (buf, Err(UsbError::Cancelled));
-                }
-                if let Some(data) = st.queue.pop_front() {
-                    let n = data.len().min(buf.len());
-                    buf[..n].copy_from_slice(&data[..n]);
-                    return (buf, Ok(n));
-                }
-                st.notify.clone()
-            };
-            notify.notified().await;
-        }
+    type Cancel = NoopCancel;
+    async fn submit(&self, buf: Vec<u8>, timeout: Duration) -> (Vec<u8>, Result<usize>) {
+        submit_in(buf, timeout, &self.state, &self.shared).await
     }
     fn cancel_all(&self) {
-        let mut st = self.state.lock().expect("mock mutex poisoned");
-        st.cancelled = true;
-        st.notify.notify_waiters();
+        self.state.lock().expect("mock mutex poisoned").cancel();
     }
 }
 
 /// Mock interrupt OUT pipe.
 #[derive(Clone)]
 pub struct MockInterruptOutPipe {
-    _addr: u8,
-    cancelled: Arc<Mutex<bool>>,
-}
-impl MockInterruptOutPipe {
-    fn new(addr: u8) -> Self {
-        Self {
-            _addr: addr,
-            cancelled: Arc::new(Mutex::new(false)),
-        }
-    }
+    #[allow(dead_code)]
+    addr: u8,
+    shared: Arc<MockDeviceShared>,
 }
 impl InterruptOutPipe for MockInterruptOutPipe {
-    type Cancel = crate::backend::NoopCancel;
+    type Cancel = NoopCancel;
     async fn submit(&self, buf: Vec<u8>, _timeout: Duration) -> (Vec<u8>, Result<usize>) {
-        if *self.cancelled.lock().expect("mock mutex poisoned") {
-            return (buf, Err(UsbError::Cancelled));
+        if self.shared.is_disconnected() {
+            return (buf, Err(UsbError::Disconnected));
         }
         let n = buf.len();
         (buf, Ok(n))
     }
-    fn cancel_all(&self) {
-        *self.cancelled.lock().expect("mock mutex poisoned") = true;
-    }
+    fn cancel_all(&self) {}
 }
 
 /// Mock hotplug watch.
 pub struct MockHotplugWatch {
     rx: broadcast::Receiver<HotplugEvent>,
     filters: Vec<DeviceFilter>,
+    state: Arc<Mutex<MockState>>,
 }
 
 impl HotplugWatchTrait for MockHotplugWatch {
@@ -537,11 +702,21 @@ impl HotplugWatchTrait for MockHotplugWatch {
         loop {
             match self.rx.recv().await {
                 Ok(ev) => {
-                    let matches = self.filters.is_empty()
-                        || self.filters.iter().any(|f| match &ev {
-                            HotplugEvent::Arrived(info) => f.matches(info),
-                            HotplugEvent::Left(_) => true,
-                        });
+                    let matches = if self.filters.is_empty() {
+                        true
+                    } else {
+                        match &ev {
+                            HotplugEvent::Arrived(info) => {
+                                self.filters.iter().any(|f| f.matches(info))
+                            }
+                            HotplugEvent::Left(id) => {
+                                let st = self.state.lock().expect("mock mutex poisoned");
+                                st.history.get(id).is_some_and(|info| {
+                                    self.filters.iter().any(|f| f.matches(info))
+                                })
+                            }
+                        }
+                    };
                     if matches {
                         return Some(ev);
                     }
@@ -605,8 +780,24 @@ impl crate::endpoint::Endpoint<MockBackend, crate::endpoint::Bulk, crate::endpoi
 struct IsoInPipeState {
     /// Queue of per-packet (status, payload) for the next submitted buffer.
     frames: VecDeque<Vec<(IsoPacketStatus, Vec<u8>)>>,
-    cancelled: bool,
     notify: Arc<Notify>,
+    cancel: watch::Sender<u64>,
+}
+
+impl IsoInPipeState {
+    fn new() -> Self {
+        let (cancel, _) = watch::channel(0u64);
+        Self {
+            frames: VecDeque::new(),
+            notify: Arc::new(Notify::new()),
+            cancel,
+        }
+    }
+
+    fn cancel(&self) {
+        let next = self.cancel.borrow().wrapping_add(1);
+        let _ = self.cancel.send(next);
+    }
 }
 
 /// Mock isochronous IN pipe.
@@ -615,22 +806,13 @@ struct IsoInPipeState {
 /// the provided `IsoInBuffer`.
 #[derive(Clone)]
 pub struct MockIsoInPipe {
-    _addr: u8,
+    #[allow(dead_code)]
+    addr: u8,
     state: Arc<Mutex<IsoInPipeState>>,
+    shared: Arc<MockDeviceShared>,
 }
 
 impl MockIsoInPipe {
-    fn new(addr: u8) -> Self {
-        Self {
-            _addr: addr,
-            state: Arc::new(Mutex::new(IsoInPipeState {
-                frames: VecDeque::new(),
-                cancelled: false,
-                notify: Arc::new(Notify::new()),
-            })),
-        }
-    }
-
     /// Enqueue one frame. Each entry maps to a packet in order.
     pub fn push_frame(&self, packets: Vec<(IsoPacketStatus, Vec<u8>)>) {
         let mut st = self.state.lock().expect("mock mutex poisoned");
@@ -639,20 +821,25 @@ impl MockIsoInPipe {
     }
 }
 
+fn mark_iso_in_cancelled(buf: &mut IsoInBuffer) {
+    for p in buf.packets_mut() {
+        p.actual_len = 0;
+        p.status = IsoPacketStatus::Cancelled;
+    }
+}
+
 impl IsoInPipe for MockIsoInPipe {
     type Cancel = NoopCancel;
-    async fn submit(&self, mut buf: IsoInBuffer, _timeout: Duration) -> (IsoInBuffer, Result<()>) {
+    async fn submit(&self, mut buf: IsoInBuffer, timeout: Duration) -> (IsoInBuffer, Result<()>) {
+        let mut cancel = self.state.lock().expect("mock mutex poisoned").cancel.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            if self.shared.is_disconnected() {
+                mark_iso_in_cancelled(&mut buf);
+                return (buf, Err(UsbError::Disconnected));
+            }
             let notify = {
                 let mut st = self.state.lock().expect("mock mutex poisoned");
-                if st.cancelled {
-                    st.cancelled = false;
-                    for p in buf.packets_mut() {
-                        p.actual_len = 0;
-                        p.status = IsoPacketStatus::Cancelled;
-                    }
-                    return (buf, Err(UsbError::Cancelled));
-                }
                 if let Some(frame) = st.frames.pop_front() {
                     for (i, (status, data)) in frame.into_iter().enumerate() {
                         if i >= buf.packets().len() {
@@ -663,10 +850,9 @@ impl IsoInPipe for MockIsoInPipe {
                             (p.offset, p.requested_len)
                         };
                         let n = data.len().min(requested_len);
-                        let start = offset;
-                        let end = start + n;
+                        let end = offset.saturating_add(n);
                         if end <= buf.data_mut().len() {
-                            buf.data_mut()[start..end].copy_from_slice(&data[..n]);
+                            buf.data_mut()[offset..end].copy_from_slice(&data[..n]);
                         }
                         let p = &mut buf.packets_mut()[i];
                         p.actual_len = n;
@@ -676,42 +862,54 @@ impl IsoInPipe for MockIsoInPipe {
                 }
                 st.notify.clone()
             };
-            notify.notified().await;
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => {
+                    mark_iso_in_cancelled(&mut buf);
+                    return (buf, Err(UsbError::Cancelled));
+                }
+                _ = wait_disconnected(&self.shared) => {
+                    mark_iso_in_cancelled(&mut buf);
+                    return (buf, Err(UsbError::Disconnected));
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return (buf, Err(UsbError::Timeout(timeout)));
+                }
+                _ = notify.notified() => {}
+            }
         }
     }
     fn cancel_all(&self) {
-        let mut st = self.state.lock().expect("mock mutex poisoned");
-        st.cancelled = true;
-        st.notify.notify_waiters();
+        self.state.lock().expect("mock mutex poisoned").cancel();
     }
 }
 
 struct IsoOutPipeState {
     /// Captured submitted frames: per-packet (status, payload_len, payload).
     frames: VecDeque<Vec<(IsoPacketStatus, usize, Vec<u8>)>>,
-    cancelled: bool,
-    notify: Arc<Notify>,
+    cancel: watch::Sender<u64>,
+}
+
+impl IsoOutPipeState {
+    fn new() -> Self {
+        let (cancel, _) = watch::channel(0u64);
+        Self {
+            frames: VecDeque::new(),
+            cancel,
+        }
+    }
 }
 
 /// Mock isochronous OUT pipe.
 #[derive(Clone)]
 pub struct MockIsoOutPipe {
-    _addr: u8,
+    #[allow(dead_code)]
+    addr: u8,
     state: Arc<Mutex<IsoOutPipeState>>,
+    shared: Arc<MockDeviceShared>,
 }
 
 impl MockIsoOutPipe {
-    fn new(addr: u8) -> Self {
-        Self {
-            _addr: addr,
-            state: Arc::new(Mutex::new(IsoOutPipeState {
-                frames: VecDeque::new(),
-                cancelled: false,
-                notify: Arc::new(Notify::new()),
-            })),
-        }
-    }
-
     /// Pop next captured frame (for assertions).
     pub fn pop_frame(&self) -> Option<Vec<(IsoPacketStatus, usize, Vec<u8>)>> {
         let mut st = self.state.lock().expect("mock mutex poisoned");
@@ -726,15 +924,14 @@ impl IsoOutPipe for MockIsoOutPipe {
         mut buf: IsoOutBuffer,
         _timeout: Duration,
     ) -> (IsoOutBuffer, Result<()>) {
-        let mut st = self.state.lock().expect("mock mutex poisoned");
-        if st.cancelled {
-            st.cancelled = false;
+        if self.shared.is_disconnected() {
             for p in buf.packets_mut() {
                 p.actual_len = 0;
                 p.status = IsoPacketStatus::Cancelled;
             }
-            return (buf, Err(UsbError::Cancelled));
+            return (buf, Err(UsbError::Disconnected));
         }
+        let mut st = self.state.lock().expect("mock mutex poisoned");
         let mut frame = Vec::new();
         let packet_count = buf.packets().len();
         for i in 0..packet_count {
@@ -753,13 +950,12 @@ impl IsoOutPipe for MockIsoOutPipe {
             frame.push((status, actual_len, payload));
         }
         st.frames.push_back(frame);
-        st.notify.notify_one();
         (buf, Ok(()))
     }
     fn cancel_all(&self) {
-        let mut st = self.state.lock().expect("mock mutex poisoned");
-        st.cancelled = true;
-        st.notify.notify_waiters();
+        let st = self.state.lock().expect("mock mutex poisoned");
+        let next = st.cancel.borrow().wrapping_add(1);
+        let _ = st.cancel.send(next);
     }
 }
 

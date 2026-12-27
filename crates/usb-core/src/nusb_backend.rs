@@ -12,12 +12,17 @@ use crate::device::{DeviceId, DeviceInfo, Speed};
 use crate::error::{Result, UsbError};
 use crate::hotplug::{DeviceFilter, HotplugEvent};
 use crate::iso::{IsoInBuffer, IsoOutBuffer};
+use core::future::poll_fn;
 use core::time::Duration;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::task::Poll;
 
+use nusb::MaybeFuture;
 use nusb::transfer::{
-    Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Interrupt, Out, Recipient, TransferError,
+    Buffer, Bulk, BulkOrInterrupt, Completion, ControlIn, ControlOut, ControlType,
+    Direction as NusbDirection, EndpointDirection, In, Interrupt, Out, Recipient, TransferError,
 };
 
 fn map_speed(s: Option<nusb::Speed>) -> Speed {
@@ -208,8 +213,8 @@ fn snapshot_device(
         }
         configs.push(ConfigDescriptor {
             configuration_value: cfg.configuration_value(),
-            attributes: 0,
-            max_power_ma: cfg.max_power() as u16,
+            attributes: cfg.attributes(),
+            max_power_ma: u16::from(cfg.max_power()) * 2,
             interfaces,
         });
     }
@@ -255,13 +260,29 @@ impl Backend for NusbBackend {
                 descriptor,
                 info,
                 disconnected: Arc::new(AtomicBool::new(false)),
+                claims: tokio::sync::Mutex::new(HashMap::new()),
             }),
         })
     }
 
     fn watch(&self, filters: Vec<DeviceFilter>) -> Result<Self::Hotplug> {
         let watch = nusb::watch_devices().map_err(map_nusb_error)?;
-        Ok(NusbHotplugWatch { watch, filters })
+        // Seed the map so disconnect events can be correlated with the same
+        // runtime ids that were emitted for connected devices.
+        let mut known = HashMap::new();
+        if let Ok(list) = nusb::list_devices().wait() {
+            for d in list {
+                let info = map_device_info(&d);
+                let matched =
+                    filters.is_empty() || filters.iter().any(|f| f.matches(&info));
+                known.insert(d.id(), (info.id, matched));
+            }
+        }
+        Ok(NusbHotplugWatch {
+            watch,
+            filters,
+            known,
+        })
     }
 }
 
@@ -271,6 +292,15 @@ struct NusbDeviceInner {
     descriptor: DeviceDescriptor,
     info: DeviceInfo,
     disconnected: Arc<AtomicBool>,
+    /// Claims keyed by interface number, shared between the device handle
+    /// (Windows EP0 control transfers need a claimed interface) and the
+    /// returned `NusbInterfaceHandle`.
+    claims: tokio::sync::Mutex<HashMap<u8, Arc<StdMutex<ClaimedInterface>>>>,
+}
+
+struct ClaimedInterface {
+    iface: Option<nusb::Interface>,
+    user_owned: bool,
 }
 
 /// nusb device handle.
@@ -297,6 +327,143 @@ impl NusbDeviceHandle {
 
     fn mark_disconnected(&self) {
         self.inner.disconnected.store(true, Ordering::Release);
+    }
+
+    fn map_claim_error(&self, interface: u8, alt: u8, e: nusb::Error) -> UsbError {
+        let msg = e.to_string().to_ascii_lowercase();
+        if msg.contains("busy") || msg.contains("claim") {
+            UsbError::Busy(interface)
+        } else if msg.contains("access") || msg.contains("permission") {
+            UsbError::Access
+        } else if msg.contains("not found") {
+            UsbError::NoInterface { iface: interface, alt }
+        } else {
+            map_nusb_error(e)
+        }
+    }
+
+    /// Interface number used for Windows EP0 control transfers.
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_arch = "wasm32"
+    )))]
+    fn control_interface_number(&self, setup: &ControlSetup) -> u8 {
+        if (setup.request_type & 0x1f) == 1 {
+            (setup.index & 0x00ff) as u8
+        } else {
+            self.inner
+                .info
+                .configs
+                .iter()
+                .flat_map(|c| c.interfaces.iter())
+                .map(|i| i.number)
+                .min()
+                .unwrap_or(0)
+        }
+    }
+
+    /// Get (or create) a claimed interface slot for a Windows control transfer.
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_arch = "wasm32"
+    )))]
+    async fn control_slot(&self, interface: u8) -> Result<Arc<StdMutex<ClaimedInterface>>> {
+        let mut map = self.inner.claims.lock().await;
+        let slot = if let Some(s) = map.get(&interface) {
+            s.clone()
+        } else {
+            let s = Arc::new(StdMutex::new(ClaimedInterface {
+                iface: None,
+                user_owned: false,
+            }));
+            map.insert(interface, s.clone());
+            s
+        };
+        let needs_claim = slot
+            .lock()
+            .map_err(|_| UsbError::Backend("interface mutex poisoned".into()))?
+            .iface
+            .is_none();
+        if needs_claim {
+            let iface = self
+                .inner
+                .dev
+                .claim_interface(interface)
+                .await
+                .map_err(|e| self.map_claim_error(interface, 0, e))?;
+            let mut g = slot
+                .lock()
+                .map_err(|_| UsbError::Backend("interface mutex poisoned".into()))?;
+            if g.iface.is_none() {
+                g.iface = Some(iface);
+            }
+        }
+        drop(map);
+        Ok(slot)
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_arch = "wasm32"
+    )))]
+    async fn control_in_via_interface(
+        &self,
+        interface: u8,
+        req: ControlIn,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let slot = self.control_slot(interface).await?;
+        let fut = {
+            let g = slot
+                .lock()
+                .map_err(|_| UsbError::Backend("interface mutex poisoned".into()))?;
+            let iface = g.iface.as_ref().ok_or(UsbError::Disconnected)?;
+            iface.control_in(req, timeout)
+        };
+        fut.await.map_err(|e| {
+            let err = map_transfer_error(e, 0);
+            if matches!(err, UsbError::Disconnected) {
+                self.mark_disconnected();
+            }
+            err
+        })
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_arch = "wasm32"
+    )))]
+    async fn control_out_via_interface(
+        &self,
+        interface: u8,
+        req: ControlOut<'_>,
+        timeout: Duration,
+    ) -> Result<usize> {
+        let len = req.data.len();
+        let slot = self.control_slot(interface).await?;
+        let fut = {
+            let g = slot
+                .lock()
+                .map_err(|_| UsbError::Backend("interface mutex poisoned".into()))?;
+            let iface = g.iface.as_ref().ok_or(UsbError::Disconnected)?;
+            iface.control_out(req, timeout)
+        };
+        fut.await.map_err(|e| {
+            let err = map_transfer_error(e, 0);
+            if matches!(err, UsbError::Disconnected) {
+                self.mark_disconnected();
+            }
+            err
+        })?;
+        Ok(len)
     }
 }
 
@@ -335,35 +502,71 @@ impl DeviceHandle for NusbDeviceHandle {
 
     async fn claim_interface(&self, interface: u8, alt_setting: u8) -> Result<Self::Interface> {
         self.ensure_connected()?;
-        let iface = self
-            .inner
-            .dev
-            .claim_interface(interface)
-            .await
-            .map_err(|e| {
-                let msg = e.to_string().to_ascii_lowercase();
-                if msg.contains("busy") || msg.contains("claim") {
-                    UsbError::Busy(interface)
-                } else if msg.contains("access") || msg.contains("permission") {
-                    UsbError::Access
-                } else if msg.contains("not found") {
+        // Hold the async claims lock across the awaitable claim so concurrent
+        // claims/control transfers on this device are serialized; never hold a
+        // std::sync guard across an await point.
+        let mut map = self.inner.claims.lock().await;
+        let slot = if let Some(s) = map.get(&interface) {
+            s.clone()
+        } else {
+            let s = Arc::new(StdMutex::new(ClaimedInterface {
+                iface: None,
+                user_owned: false,
+            }));
+            map.insert(interface, s.clone());
+            s
+        };
+        let (user_owned, has_iface) = {
+            let g = slot
+                .lock()
+                .map_err(|_| UsbError::Backend("interface mutex poisoned".into()))?;
+            (g.user_owned, g.iface.is_some())
+        };
+        if user_owned {
+            return Err(UsbError::Busy(interface));
+        }
+        if !has_iface {
+            let iface = self
+                .inner
+                .dev
+                .claim_interface(interface)
+                .await
+                .map_err(|e| self.map_claim_error(interface, alt_setting, e))?;
+            let mut g = slot
+                .lock()
+                .map_err(|_| UsbError::Backend("interface mutex poisoned".into()))?;
+            g.iface = Some(iface);
+        }
+        if alt_setting != 0 {
+            let fut = {
+                let g = slot
+                    .lock()
+                    .map_err(|_| UsbError::Backend("interface mutex poisoned".into()))?;
+                let iface = g.iface.as_ref().ok_or(UsbError::Disconnected)?;
+                iface.set_alt_setting(alt_setting)
+            };
+            fut.await.map_err(|e| {
+                let err = map_nusb_error(e);
+                if matches!(err, UsbError::NotFound(_)) {
                     UsbError::NoInterface {
                         iface: interface,
                         alt: alt_setting,
                     }
                 } else {
-                    map_nusb_error(e)
+                    err
                 }
             })?;
-        if alt_setting != 0 {
-            iface
-                .set_alt_setting(alt_setting)
-                .await
-                .map_err(map_nusb_error)?;
         }
+        {
+            let mut g = slot
+                .lock()
+                .map_err(|_| UsbError::Backend("interface mutex poisoned".into()))?;
+            g.user_owned = true;
+        }
+        drop(map);
         Ok(NusbInterfaceHandle {
             inner: Arc::new(NusbInterfaceInner {
-                iface: StdMutex::new(Some(iface)),
+                claim: slot,
                 number: interface,
                 alt_setting: StdMutex::new(alt_setting),
                 disconnected: self.inner.disconnected.clone(),
@@ -404,22 +607,9 @@ impl DeviceHandle for NusbDeviceHandle {
             target_arch = "wasm32"
         )))]
         {
-            // Windows: control transfers must go through an interface handle.
-            let iface_num = (setup.index & 0x00ff) as u8;
-            let iface = self
-                .inner
-                .dev
-                .claim_interface(iface_num)
-                .await
-                .map_err(map_nusb_error)?;
-            let data = iface.control_in(req, timeout).await.map_err(|e| {
-                let err = map_transfer_error(e, 0);
-                if matches!(err, UsbError::Disconnected) {
-                    self.mark_disconnected();
-                }
-                err
-            })?;
-            Ok(data)
+            // Windows: control transfers must go through a claimed interface.
+            let iface_num = self.control_interface_number(&setup);
+            self.control_in_via_interface(iface_num, req, timeout).await
         }
     }
 
@@ -438,7 +628,6 @@ impl DeviceHandle for NusbDeviceHandle {
             index: setup.index,
             data,
         };
-        let len = data.len();
         #[cfg(any(
             target_os = "linux",
             target_os = "macos",
@@ -446,6 +635,7 @@ impl DeviceHandle for NusbDeviceHandle {
             target_arch = "wasm32"
         ))]
         {
+            let len = data.len();
             self.inner
                 .dev
                 .control_out(req, timeout)
@@ -466,27 +656,14 @@ impl DeviceHandle for NusbDeviceHandle {
             target_arch = "wasm32"
         )))]
         {
-            let iface_num = (setup.index & 0x00ff) as u8;
-            let iface = self
-                .inner
-                .dev
-                .claim_interface(iface_num)
-                .await
-                .map_err(map_nusb_error)?;
-            iface.control_out(req, timeout).await.map_err(|e| {
-                let err = map_transfer_error(e, 0);
-                if matches!(err, UsbError::Disconnected) {
-                    self.mark_disconnected();
-                }
-                err
-            })?;
-            Ok(len)
+            let iface_num = self.control_interface_number(&setup);
+            self.control_out_via_interface(iface_num, req, timeout).await
         }
     }
 }
 
 struct NusbInterfaceInner {
-    iface: StdMutex<Option<nusb::Interface>>,
+    claim: Arc<StdMutex<ClaimedInterface>>,
     number: u8,
     alt_setting: StdMutex<u8>,
     disconnected: Arc<AtomicBool>,
@@ -512,10 +689,10 @@ impl NusbInterfaceHandle {
         }
         let g = self
             .inner
-            .iface
+            .claim
             .lock()
             .map_err(|_| UsbError::Backend("interface mutex poisoned".into()))?;
-        let iface = g.as_ref().ok_or(UsbError::Disconnected)?;
+        let iface = g.iface.as_ref().ok_or(UsbError::Disconnected)?;
         f(iface)
     }
 }
@@ -547,7 +724,12 @@ impl InterfaceHandle for NusbInterfaceHandle {
                 .map_err(|e| map_open_ep_error(address, e))
         })?;
         Ok(NusbBulkIn {
-            inner: Arc::new(PipeInner::new(ep, address, self.inner.disconnected.clone())),
+            inner: Arc::new(PipeInner::new(
+                ep,
+                address,
+                self.inner.disconnected.clone(),
+                nusb_endpoint_cancel::<Bulk, In>,
+            )),
         })
     }
     fn bulk_out(&self, address: u8, _max_packet: u16) -> Result<Self::BulkOut> {
@@ -557,7 +739,12 @@ impl InterfaceHandle for NusbInterfaceHandle {
                 .map_err(|e| map_open_ep_error(address, e))
         })?;
         Ok(NusbBulkOut {
-            inner: Arc::new(PipeInner::new(ep, address, self.inner.disconnected.clone())),
+            inner: Arc::new(PipeInner::new(
+                ep,
+                address,
+                self.inner.disconnected.clone(),
+                nusb_endpoint_cancel::<Bulk, Out>,
+            )),
         })
     }
     fn interrupt_in(&self, address: u8, _max_packet: u16) -> Result<Self::InterruptIn> {
@@ -567,7 +754,12 @@ impl InterfaceHandle for NusbInterfaceHandle {
                 .map_err(|e| map_open_ep_error(address, e))
         })?;
         Ok(NusbInterruptIn {
-            inner: Arc::new(PipeInner::new(ep, address, self.inner.disconnected.clone())),
+            inner: Arc::new(PipeInner::new(
+                ep,
+                address,
+                self.inner.disconnected.clone(),
+                nusb_endpoint_cancel::<Interrupt, In>,
+            )),
         })
     }
     fn interrupt_out(&self, address: u8, _max_packet: u16) -> Result<Self::InterruptOut> {
@@ -577,7 +769,12 @@ impl InterfaceHandle for NusbInterfaceHandle {
                 .map_err(|e| map_open_ep_error(address, e))
         })?;
         Ok(NusbInterruptOut {
-            inner: Arc::new(PipeInner::new(ep, address, self.inner.disconnected.clone())),
+            inner: Arc::new(PipeInner::new(
+                ep,
+                address,
+                self.inner.disconnected.clone(),
+                nusb_endpoint_cancel::<Interrupt, Out>,
+            )),
         })
     }
 
@@ -641,14 +838,14 @@ impl InterfaceHandle for NusbInterfaceHandle {
         if self.inner.disconnected.load(Ordering::Acquire) {
             return Err(UsbError::Disconnected);
         }
-        // nusb::Interface::set_alt_setting takes &self.
+        // nusb::Interface::set_alt_setting takes &self and returns an owned future.
         let fut = {
             let g = self
                 .inner
-                .iface
+                .claim
                 .lock()
                 .map_err(|_| UsbError::Backend("interface mutex poisoned".into()))?;
-            let iface = g.as_ref().ok_or(UsbError::Disconnected)?;
+            let iface = g.iface.as_ref().ok_or(UsbError::Disconnected)?;
             iface.set_alt_setting(alt)
         };
         fut.await.map_err(map_nusb_error)?;
@@ -661,10 +858,19 @@ impl InterfaceHandle for NusbInterfaceHandle {
     }
 
     fn release(&self) {
-        if let Ok(mut g) = self.inner.iface.lock() {
-            // Dropping the interface releases it in nusb.
-            let _ = g.take();
+        if let Ok(mut g) = self.inner.claim.lock() {
+            if g.user_owned {
+                // Dropping the interface releases it in nusb.
+                g.iface.take();
+                g.user_owned = false;
+            }
         }
+    }
+}
+
+impl Drop for NusbInterfaceHandle {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -683,16 +889,70 @@ struct PipeInner<E> {
     endpoint: StdMutex<E>,
     address: u8,
     disconnected: Arc<AtomicBool>,
-    cancelled: AtomicBool,
+    cancel_tx: tokio::sync::watch::Sender<u64>,
+    cancel_fn: fn(&mut E),
+    // Serializes transfers on this endpoint (a dropped future releases it).
+    serial: tokio::sync::Mutex<()>,
 }
 
 impl<E> PipeInner<E> {
-    fn new(endpoint: E, address: u8, disconnected: Arc<AtomicBool>) -> Self {
+    fn new(
+        endpoint: E,
+        address: u8,
+        disconnected: Arc<AtomicBool>,
+        cancel_fn: fn(&mut E),
+    ) -> Self {
         Self {
             endpoint: StdMutex::new(endpoint),
             address,
             disconnected,
-            cancelled: AtomicBool::new(false),
+            cancel_tx: tokio::sync::watch::channel(0).0,
+            cancel_fn,
+            serial: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn cancel_endpoint(&self) {
+        match self.endpoint.lock() {
+            Ok(mut ep) => (self.cancel_fn)(&mut ep),
+            Err(poisoned) => {
+                let mut ep = poisoned.into_inner();
+                (self.cancel_fn)(&mut ep);
+            }
+        }
+    }
+
+    fn cancel_all(&self) {
+        self.cancel_tx.send_modify(|g| *g = g.wrapping_add(1));
+        self.cancel_endpoint();
+    }
+}
+
+impl<E> Drop for PipeInner<E> {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
+
+fn nusb_endpoint_cancel<EpType, Dir>(ep: &mut nusb::Endpoint<EpType, Dir>)
+where
+    EpType: BulkOrInterrupt,
+    Dir: EndpointDirection,
+{
+    if ep.pending() > 0 {
+        ep.cancel_all();
+    }
+}
+
+struct SubmitGuard<E> {
+    inner: Arc<PipeInner<E>>,
+    armed: bool,
+}
+
+impl<E> Drop for SubmitGuard<E> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.cancel_all();
         }
     }
 }
@@ -701,16 +961,215 @@ impl<E> PipeInner<E> {
 #[derive(Clone)]
 pub struct NusbCancelToken<E> {
     inner: Arc<PipeInner<E>>,
-    // cancel_all requires &mut Endpoint; we do it by locking.
-    // type-erased action stored as fn pointer is not enough, so we use a closure.
-    #[allow(clippy::type_complexity)]
-    do_cancel: Arc<dyn Fn(&Arc<PipeInner<E>>) + Send + Sync>,
 }
 
 impl<E: Send + Sync + 'static> TransferCancel for NusbCancelToken<E> {
     fn cancel(&self) {
-        self.inner.cancelled.store(true, Ordering::Release);
-        (self.do_cancel)(&self.inner);
+        self.inner.cancel_all();
+    }
+}
+
+fn lock_endpoint<E>(
+    endpoint: &StdMutex<E>,
+) -> std::sync::MutexGuard<'_, E> {
+    endpoint.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn drain_pending<EpType, Dir>(endpoint: &StdMutex<nusb::Endpoint<EpType, Dir>>)
+where
+    EpType: BulkOrInterrupt,
+    Dir: EndpointDirection,
+{
+    poll_fn(|cx| {
+        let mut ep = lock_endpoint(endpoint);
+        while ep.pending() > 0 {
+            match ep.poll_next_complete(cx) {
+                Poll::Ready(completion) => drop(completion),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(())
+    })
+    .await;
+}
+
+async fn wait_completion<EpType, Dir>(
+    endpoint: &StdMutex<nusb::Endpoint<EpType, Dir>>,
+) -> Completion
+where
+    EpType: BulkOrInterrupt,
+    Dir: EndpointDirection,
+{
+    poll_fn(|cx| {
+        let mut ep = lock_endpoint(endpoint);
+        ep.poll_next_complete(cx)
+    })
+    .await
+}
+
+async fn submit_nusb<EpType, Dir>(
+    inner: &Arc<PipeInner<nusb::Endpoint<EpType, Dir>>>,
+    mut buf: Vec<u8>,
+    timeout: Duration,
+) -> (Vec<u8>, Result<usize>)
+where
+    EpType: BulkOrInterrupt,
+    Dir: EndpointDirection,
+{
+    if inner.disconnected.load(Ordering::Acquire) {
+        return (buf, Err(UsbError::Disconnected));
+    }
+
+    let _permit = inner.serial.lock().await;
+    if inner.disconnected.load(Ordering::Acquire) {
+        return (buf, Err(UsbError::Disconnected));
+    }
+
+    // Drain completions left behind by a previously cancelled/dropped transfer
+    // before submitting a new one.
+    let had_pending = {
+        let mut ep = lock_endpoint(&inner.endpoint);
+        if ep.pending() > 0 {
+            (inner.cancel_fn)(&mut ep);
+            true
+        } else {
+            false
+        }
+    };
+    if had_pending {
+        match tokio::time::timeout(Duration::from_secs(2), drain_pending(&inner.endpoint)).await {
+            Ok(()) => {}
+            Err(_) => {
+                return (
+                    buf,
+                    Err(UsbError::Backend(
+                        "timed out draining cancelled transfers".into(),
+                    )),
+                );
+            }
+        }
+        if inner.disconnected.load(Ordering::Acquire) {
+            return (buf, Err(UsbError::Disconnected));
+        }
+    }
+
+    let is_in = Dir::DIR == NusbDirection::In;
+    let original_len = buf.len();
+    if is_in && original_len == 0 {
+        return (buf, Ok(0));
+    }
+
+    let mut cancel_rx = inner.cancel_tx.subscribe();
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
+    let mut guard = SubmitGuard {
+        inner: inner.clone(),
+        armed: false,
+    };
+
+    {
+        let mut ep = lock_endpoint(&inner.endpoint);
+        if is_in {
+            let max_packet = ep.max_packet_size().max(1);
+            let requested = original_len.div_ceil(max_packet).saturating_mul(max_packet);
+            if requested > buf.len() {
+                buf.resize(requested, 0);
+            }
+            let mut b = Buffer::from(buf);
+            b.set_requested_len(requested);
+            ep.submit(b);
+        } else {
+            let b = Buffer::from(buf);
+            ep.submit(b);
+        }
+        guard.armed = true;
+    }
+
+    let mut cancelled = false;
+    let mut timed_out = false;
+    let completion = loop {
+        let complete = wait_completion(&inner.endpoint);
+        if !cancelled && !timed_out {
+            tokio::select! {
+                biased;
+                c = complete => break c,
+                changed = cancel_rx.changed() => {
+                    if changed.is_ok() {
+                        cancelled = true;
+                        inner.cancel_endpoint();
+                    }
+                }
+                _ = async {
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => core::future::pending::<()>().await,
+                    }
+                } => {
+                    timed_out = true;
+                    inner.cancel_endpoint();
+                }
+            }
+        } else {
+            // The transfer was cancelled/timed out. Wait briefly for the
+            // completion so the endpoint queue is clean and the buffer is
+            // recovered; if the platform does not deliver it promptly, leave
+            // it for the next submit to drain.
+            match tokio::time::timeout(Duration::from_secs(2), complete).await {
+                Ok(c) => break c,
+                Err(_) => {
+                    guard.armed = false;
+                    let err = if timed_out && !cancelled {
+                        UsbError::Timeout(timeout)
+                    } else {
+                        UsbError::Cancelled
+                    };
+                    return (Vec::new(), Err(err));
+                }
+            }
+        }
+    };
+    guard.armed = false;
+
+    let status = completion.status;
+    let actual_len = completion.actual_len;
+    let mut out = completion.buffer.into_vec();
+    if is_in {
+        if actual_len <= original_len {
+            if out.len() < actual_len {
+                out.resize(actual_len, 0);
+            }
+            out.truncate(original_len);
+            out.resize(original_len, 0);
+        } else {
+            out.truncate(original_len);
+            out.resize(original_len, 0);
+        }
+    } else if out.len() != original_len {
+        out.resize(original_len, 0);
+    }
+
+    match status {
+        Ok(()) if is_in && actual_len > original_len => (
+            out,
+            Err(UsbError::Protocol(format!(
+                "IN transfer overflow: received {actual_len} bytes into {original_len}-byte buffer"
+            ))),
+        ),
+        Ok(()) => (out, Ok(actual_len)),
+        Err(e) => {
+            let err = if matches!(e, TransferError::Cancelled) {
+                if timed_out && !cancelled {
+                    UsbError::Timeout(timeout)
+                } else {
+                    UsbError::Cancelled
+                }
+            } else {
+                map_transfer_error(e, inner.address)
+            };
+            if matches!(err, UsbError::Disconnected) {
+                inner.disconnected.store(true, Ordering::Release);
+            }
+            (out, Err(err))
+        }
     }
 }
 
@@ -728,55 +1187,10 @@ impl std::fmt::Debug for NusbBulkIn {
 impl BulkInPipe for NusbBulkIn {
     type Cancel = NusbCancelToken<nusb::Endpoint<Bulk, In>>;
     async fn submit(&self, buf: Vec<u8>, timeout: Duration) -> (Vec<u8>, Result<usize>) {
-        if self.inner.disconnected.load(Ordering::Acquire) {
-            return (buf, Err(UsbError::Disconnected));
-        }
-        self.inner.cancelled.store(false, Ordering::Release);
-        let inner = self.inner.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let mut ep = match inner.endpoint.lock() {
-                Ok(g) => g,
-                Err(_) => return Err((buf, UsbError::Backend("endpoint mutex poisoned".into()))),
-            };
-            if inner.disconnected.load(Ordering::Acquire) {
-                return Err((buf, UsbError::Disconnected));
-            }
-            let mut b = Buffer::new(buf.len());
-            b.set_requested_len(buf.len());
-            let completion = ep.transfer_blocking(b, timeout);
-            match completion.status {
-                Ok(()) => {
-                    let n = completion.actual_len;
-                    let mut out = buf;
-                    let v = completion.buffer.into_vec();
-                    let copy = n.min(out.len()).min(v.len());
-                    out[..copy].copy_from_slice(&v[..copy]);
-                    Ok((out, n))
-                }
-                Err(e) => {
-                    let err = map_transfer_error(e, inner.address);
-                    if matches!(err, UsbError::Disconnected) {
-                        inner.disconnected.store(true, Ordering::Release);
-                    }
-                    Err((buf, err))
-                }
-            }
-        })
-        .await;
-        match res {
-            Ok(Ok((out, n))) => (out, Ok(n)),
-            Ok(Err((out, err))) => (out, Err(err)),
-            Err(e) => (
-                Vec::new(),
-                Err(UsbError::Backend(format!("transfer task join error: {e}"))),
-            ),
-        }
+        submit_nusb(&self.inner, buf, timeout).await
     }
     fn cancel_all(&self) {
-        self.inner.cancelled.store(true, Ordering::Release);
-        if let Ok(mut ep) = self.inner.endpoint.lock() {
-            ep.cancel_all();
-        }
+        self.inner.cancel_all();
     }
 }
 
@@ -794,47 +1208,10 @@ impl std::fmt::Debug for NusbBulkOut {
 impl BulkOutPipe for NusbBulkOut {
     type Cancel = NusbCancelToken<nusb::Endpoint<Bulk, Out>>;
     async fn submit(&self, buf: Vec<u8>, timeout: Duration) -> (Vec<u8>, Result<usize>) {
-        if self.inner.disconnected.load(Ordering::Acquire) {
-            return (buf, Err(UsbError::Disconnected));
-        }
-        self.inner.cancelled.store(false, Ordering::Release);
-        let inner = self.inner.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let mut ep = match inner.endpoint.lock() {
-                Ok(g) => g,
-                Err(_) => return Err((buf, UsbError::Backend("endpoint mutex poisoned".into()))),
-            };
-            if inner.disconnected.load(Ordering::Acquire) {
-                return Err((buf, UsbError::Disconnected));
-            }
-            let b = Buffer::from(buf.clone());
-            let completion = ep.transfer_blocking(b, timeout);
-            match completion.status {
-                Ok(()) => Ok((buf, completion.actual_len)),
-                Err(e) => {
-                    let err = map_transfer_error(e, inner.address);
-                    if matches!(err, UsbError::Disconnected) {
-                        inner.disconnected.store(true, Ordering::Release);
-                    }
-                    Err((buf, err))
-                }
-            }
-        })
-        .await;
-        match res {
-            Ok(Ok((out, n))) => (out, Ok(n)),
-            Ok(Err((out, err))) => (out, Err(err)),
-            Err(e) => (
-                Vec::new(),
-                Err(UsbError::Backend(format!("transfer task join error: {e}"))),
-            ),
-        }
+        submit_nusb(&self.inner, buf, timeout).await
     }
     fn cancel_all(&self) {
-        self.inner.cancelled.store(true, Ordering::Release);
-        if let Ok(mut ep) = self.inner.endpoint.lock() {
-            ep.cancel_all();
-        }
+        self.inner.cancel_all();
     }
 }
 
@@ -852,53 +1229,10 @@ impl std::fmt::Debug for NusbInterruptIn {
 impl InterruptInPipe for NusbInterruptIn {
     type Cancel = NusbCancelToken<nusb::Endpoint<Interrupt, In>>;
     async fn submit(&self, buf: Vec<u8>, timeout: Duration) -> (Vec<u8>, Result<usize>) {
-        if self.inner.disconnected.load(Ordering::Acquire) {
-            return (buf, Err(UsbError::Disconnected));
-        }
-        let inner = self.inner.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let mut ep = match inner.endpoint.lock() {
-                Ok(g) => g,
-                Err(_) => return Err((buf, UsbError::Backend("endpoint mutex poisoned".into()))),
-            };
-            if inner.disconnected.load(Ordering::Acquire) {
-                return Err((buf, UsbError::Disconnected));
-            }
-            let mut b = Buffer::new(buf.len());
-            b.set_requested_len(buf.len());
-            let completion = ep.transfer_blocking(b, timeout);
-            match completion.status {
-                Ok(()) => {
-                    let n = completion.actual_len;
-                    let mut out = buf;
-                    let v = completion.buffer.into_vec();
-                    let copy = n.min(out.len()).min(v.len());
-                    out[..copy].copy_from_slice(&v[..copy]);
-                    Ok((out, n))
-                }
-                Err(e) => {
-                    let err = map_transfer_error(e, inner.address);
-                    if matches!(err, UsbError::Disconnected) {
-                        inner.disconnected.store(true, Ordering::Release);
-                    }
-                    Err((buf, err))
-                }
-            }
-        })
-        .await;
-        match res {
-            Ok(Ok((out, n))) => (out, Ok(n)),
-            Ok(Err((out, err))) => (out, Err(err)),
-            Err(e) => (
-                Vec::new(),
-                Err(UsbError::Backend(format!("transfer task join error: {e}"))),
-            ),
-        }
+        submit_nusb(&self.inner, buf, timeout).await
     }
     fn cancel_all(&self) {
-        if let Ok(mut ep) = self.inner.endpoint.lock() {
-            ep.cancel_all();
-        }
+        self.inner.cancel_all();
     }
 }
 
@@ -916,45 +1250,10 @@ impl std::fmt::Debug for NusbInterruptOut {
 impl InterruptOutPipe for NusbInterruptOut {
     type Cancel = NusbCancelToken<nusb::Endpoint<Interrupt, Out>>;
     async fn submit(&self, buf: Vec<u8>, timeout: Duration) -> (Vec<u8>, Result<usize>) {
-        if self.inner.disconnected.load(Ordering::Acquire) {
-            return (buf, Err(UsbError::Disconnected));
-        }
-        let inner = self.inner.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let mut ep = match inner.endpoint.lock() {
-                Ok(g) => g,
-                Err(_) => return Err((buf, UsbError::Backend("endpoint mutex poisoned".into()))),
-            };
-            if inner.disconnected.load(Ordering::Acquire) {
-                return Err((buf, UsbError::Disconnected));
-            }
-            let b = Buffer::from(buf.clone());
-            let completion = ep.transfer_blocking(b, timeout);
-            match completion.status {
-                Ok(()) => Ok((buf, completion.actual_len)),
-                Err(e) => {
-                    let err = map_transfer_error(e, inner.address);
-                    if matches!(err, UsbError::Disconnected) {
-                        inner.disconnected.store(true, Ordering::Release);
-                    }
-                    Err((buf, err))
-                }
-            }
-        })
-        .await;
-        match res {
-            Ok(Ok((out, n))) => (out, Ok(n)),
-            Ok(Err((out, err))) => (out, Err(err)),
-            Err(e) => (
-                Vec::new(),
-                Err(UsbError::Backend(format!("transfer task join error: {e}"))),
-            ),
-        }
+        submit_nusb(&self.inner, buf, timeout).await
     }
     fn cancel_all(&self) {
-        if let Ok(mut ep) = self.inner.endpoint.lock() {
-            ep.cancel_all();
-        }
+        self.inner.cancel_all();
     }
 }
 
@@ -962,6 +1261,9 @@ impl InterruptOutPipe for NusbInterruptOut {
 pub struct NusbHotplugWatch {
     watch: nusb::hotplug::HotplugWatch,
     filters: Vec<DeviceFilter>,
+    /// Maps nusb's opaque device id to the runtime [`DeviceId`] and whether
+    /// the device matched the configured filters.
+    known: HashMap<nusb::DeviceId, (DeviceId, bool)>,
 }
 
 impl std::fmt::Debug for NusbHotplugWatch {
@@ -976,29 +1278,23 @@ impl HotplugWatch for NusbHotplugWatch {
         use std::future::poll_fn;
         loop {
             let ev = poll_fn(|cx| std::pin::Pin::new(&mut self.watch).poll_next(cx)).await?;
-            let mapped = match ev {
+            match ev {
                 nusb::hotplug::HotplugEvent::Connected(info) => {
-                    HotplugEvent::Arrived(map_device_info(&info))
+                    let runtime = map_device_info(&info);
+                    let matched = self.filters.is_empty()
+                        || self.filters.iter().any(|f| f.matches(&runtime));
+                    self.known.insert(info.id(), (runtime.id.clone(), matched));
+                    if matched {
+                        return Some(HotplugEvent::Arrived(runtime));
+                    }
                 }
                 nusb::hotplug::HotplugEvent::Disconnected(id) => {
-                    // We don't have full info; synthesize an id.
-                    // nusb DeviceId is opaque; store hash.
-                    let backend_key = hash_id(&[&format!("{:?}", id)]);
-                    HotplugEvent::Left(DeviceId {
-                        bus: 0,
-                        address: 0,
-                        port_path: Default::default(),
-                        backend_key,
-                    })
+                    if let Some((runtime_id, matched)) = self.known.remove(&id) {
+                        if matched {
+                            return Some(HotplugEvent::Left(runtime_id));
+                        }
+                    }
                 }
-            };
-            let matches = self.filters.is_empty()
-                || self.filters.iter().any(|f| match &mapped {
-                    HotplugEvent::Arrived(info) => f.matches(info),
-                    HotplugEvent::Left(_) => true,
-                });
-            if matches {
-                return Some(mapped);
             }
         }
     }

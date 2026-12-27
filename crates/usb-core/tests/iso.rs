@@ -85,6 +85,23 @@ async fn iso_in_stream_ring_resubmits_and_reports_missed() {
 }
 
 #[tokio::test]
+async fn iso_out_iter_uses_actual_len() {
+    use usb_core::IsoOutBuffer;
+
+    let mut buf = IsoOutBuffer::new(2, 4).unwrap();
+    buf.data_mut()[..8].copy_from_slice(b"abcdefgh");
+    for p in buf.packets_mut() {
+        p.actual_len = 2;
+        p.status = IsoPacketStatus::Ok;
+    }
+    let chunks: Vec<Vec<u8>> = buf.iter().map(|(d, s)| {
+        assert_eq!(s, IsoPacketStatus::Ok);
+        d.to_vec()
+    }).collect();
+    assert_eq!(chunks, vec![b"ab".to_vec(), b"ef".to_vec()]);
+}
+
+#[tokio::test]
 async fn iso_in_stream_fail_on_missed_policy() {
     let host = sample_host();
     let dev = host

@@ -85,7 +85,7 @@ fn port_path(dev: &rusb::Device<rusb::GlobalContext>) -> smallvec::SmallVec<[u8;
     dev.port_numbers().unwrap_or_default().into_iter().collect()
 }
 
-fn make_device_id(dev: &rusb::Device<rusb::GlobalContext>, serial: Option<&str>) -> DeviceId {
+fn make_device_id(dev: &rusb::Device<rusb::GlobalContext>) -> DeviceId {
     let bus = dev.bus_number();
     let address = dev.address();
     let pp = port_path(dev);
@@ -99,13 +99,14 @@ fn make_device_id(dev: &rusb::Device<rusb::GlobalContext>, serial: Option<&str>)
         .map(|b| b.to_string())
         .collect::<Vec<_>>()
         .join(".");
+    // Runtime id must be computable without opening the device (which may be
+    // claimed by us or another process) and must stay stable across hotplug polls.
     let backend_key = hash_id(&[
         &bus.to_string(),
         &address.to_string(),
         &pp_str,
         &format!("{vid:04x}"),
         &format!("{pid:04x}"),
-        serial.unwrap_or(""),
     ]);
     DeviceId {
         bus,
@@ -225,7 +226,7 @@ fn build_device_info(dev: &rusb::Device<rusb::GlobalContext>) -> Result<DeviceIn
         }
         Err(_) => (None, None, None),
     };
-    let id = make_device_id(dev, serial.as_deref());
+    let id = make_device_id(dev);
     let (_descriptor, configs) = build_descriptors(dev)?;
     Ok(DeviceInfo {
         id,
@@ -242,31 +243,8 @@ fn build_device_info(dev: &rusb::Device<rusb::GlobalContext>) -> Result<DeviceIn
 
 fn find_rusb_device(id: &DeviceId) -> Result<rusb::Device<rusb::GlobalContext>> {
     let list = rusb::devices().map_err(|e| UsbError::Backend(format!("list devices: {e}")))?;
-    // Prefer exact bus/address + full id match.
     for dev in list.iter() {
-        if dev.bus_number() == id.bus && dev.address() == id.address {
-            let serial = dev.open().ok().and_then(|h| {
-                dev.device_descriptor()
-                    .ok()
-                    .and_then(|d| d.serial_number_string_index())
-                    .and_then(|i| read_ascii_string(&h, i))
-            });
-            let cand = make_device_id(&dev, serial.as_deref());
-            if &cand == id || cand.backend_key == id.backend_key {
-                return Ok(dev);
-            }
-        }
-    }
-    // Fallback: full scan by key.
-    let list = rusb::devices().map_err(|e| UsbError::Backend(format!("list devices: {e}")))?;
-    for dev in list.iter() {
-        let serial = dev.open().ok().and_then(|h| {
-            dev.device_descriptor()
-                .ok()
-                .and_then(|d| d.serial_number_string_index())
-                .and_then(|i| read_ascii_string(&h, i))
-        });
-        let cand = make_device_id(&dev, serial.as_deref());
+        let cand = make_device_id(&dev);
         if &cand == id || cand.backend_key == id.backend_key {
             return Ok(dev);
         }
@@ -282,17 +260,18 @@ static EVENT_LOOP: std::sync::OnceLock<EventLoop> = std::sync::OnceLock::new();
 
 struct EventLoop {
     _running: Arc<AtomicBool>,
+    event_thread: thread::ThreadId,
 }
 
 fn ensure_event_loop() {
     EVENT_LOOP.get_or_init(|| {
         let running = Arc::new(AtomicBool::new(true));
         let r = running.clone();
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("rusb-libusb-events".into())
             .spawn(move || {
                 while r.load(Ordering::Acquire) {
-                    let mut tv = rusb::ffi::libusb_timeval {
+                    let mut tv = libc::timeval {
                         tv_sec: 0,
                         tv_usec: 100_000,
                     };
@@ -311,8 +290,17 @@ fn ensure_event_loop() {
                 }
             })
             .expect("spawn libusb event loop thread");
-        EventLoop { running }
+        EventLoop {
+            _running: running,
+            event_thread: handle.thread().id(),
+        }
     });
+}
+
+fn is_event_thread() -> bool {
+    EVENT_LOOP
+        .get()
+        .is_some_and(|e| e.event_thread == thread::current().id())
 }
 
 fn interrupt_event_loop() {
@@ -323,13 +311,43 @@ fn interrupt_event_loop() {
 /* Async transfer plumbing                                                    */
 /* -------------------------------------------------------------------------- */
 
+/// Shared ownership of an allocated `libusb_transfer`.
+///
+/// The transfer is freed only when the last reference (completion callback or
+/// cancel token) goes away. This guarantees `libusb_cancel_transfer` can never
+/// race with `libusb_free_transfer`.
+#[derive(Debug)]
+struct TransferSlot {
+    ptr: AtomicPtr<rusb::ffi::libusb_transfer>,
+    done: AtomicBool,
+}
+
+impl TransferSlot {
+    fn new(ptr: *mut rusb::ffi::libusb_transfer) -> Self {
+        Self {
+            ptr: AtomicPtr::new(ptr),
+            done: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Drop for TransferSlot {
+    fn drop(&mut self) {
+        let ptr = *self.ptr.get_mut();
+        if !ptr.is_null() {
+            unsafe { rusb::ffi::libusb_free_transfer(ptr) };
+        }
+    }
+}
+
 struct TransferState {
     sender: Option<tokio::sync::oneshot::Sender<(Vec<u8>, Result<usize>)>>,
     buf: Vec<u8>,
     endpoint: u8,
     timeout: Duration,
-    ptr_slot: Arc<AtomicPtr<rusb::ffi::libusb_transfer>>,
-    done: Arc<AtomicBool>,
+    slot: Arc<TransferSlot>,
+    // Keep the device handle alive until the callback has run.
+    _dev: Arc<RusbDeviceInner>,
 }
 
 extern "system" fn transfer_cb(transfer: *mut rusb::ffi::libusb_transfer) {
@@ -339,14 +357,10 @@ extern "system" fn transfer_cb(transfer: *mut rusb::ffi::libusb_transfer) {
         }
         let state_ptr = (*transfer).user_data as *mut TransferState;
         if state_ptr.is_null() {
-            rusb::ffi::libusb_free_transfer(transfer);
             return;
         }
         let mut state = Box::from_raw(state_ptr);
-        state.done.store(true, Ordering::Release);
-        state
-            .ptr_slot
-            .store(std::ptr::null_mut(), Ordering::Release);
+        state.slot.done.store(true, Ordering::Release);
 
         let status = (*transfer).status;
         let actual = (*transfer).actual_length as usize;
@@ -354,15 +368,19 @@ extern "system" fn transfer_cb(transfer: *mut rusb::ffi::libusb_transfer) {
         let timeout = state.timeout;
 
         let res = match status {
-            s if s == rusb::ffi::LIBUSB_TRANSFER_COMPLETED => Ok(actual.min(state.buf.len())),
-            s if s == rusb::ffi::LIBUSB_TRANSFER_CANCELLED => Err(UsbError::Cancelled),
-            s if s == rusb::ffi::LIBUSB_TRANSFER_ERROR => {
+            s if s == rusb::constants::LIBUSB_TRANSFER_COMPLETED => {
+                Ok(actual.min(state.buf.len()))
+            }
+            s if s == rusb::constants::LIBUSB_TRANSFER_CANCELLED => Err(UsbError::Cancelled),
+            s if s == rusb::constants::LIBUSB_TRANSFER_ERROR => {
                 Err(UsbError::Backend("libusb transfer error".into()))
             }
-            s if s == rusb::ffi::LIBUSB_TRANSFER_TIMED_OUT => Err(UsbError::Timeout(timeout)),
-            s if s == rusb::ffi::LIBUSB_TRANSFER_STALL => Err(UsbError::Stall { endpoint }),
-            s if s == rusb::ffi::LIBUSB_TRANSFER_NO_DEVICE => Err(UsbError::Disconnected),
-            s if s == rusb::ffi::LIBUSB_TRANSFER_OVERFLOW => {
+            s if s == rusb::constants::LIBUSB_TRANSFER_TIMED_OUT => Err(UsbError::Timeout(timeout)),
+            s if s == rusb::constants::LIBUSB_TRANSFER_STALL => {
+                Err(UsbError::Stall { endpoint })
+            }
+            s if s == rusb::constants::LIBUSB_TRANSFER_NO_DEVICE => Err(UsbError::Disconnected),
+            s if s == rusb::constants::LIBUSB_TRANSFER_OVERFLOW => {
                 Err(UsbError::Protocol("transfer overflow".into()))
             }
             other => Err(UsbError::Backend(format!(
@@ -374,8 +392,7 @@ extern "system" fn transfer_cb(transfer: *mut rusb::ffi::libusb_transfer) {
         if let Some(tx) = state.sender.take() {
             let _ = tx.send((buf, res));
         }
-
-        rusb::ffi::libusb_free_transfer(transfer);
+        // `state` drops here, releasing its references to the slot and device.
     }
 }
 
@@ -393,22 +410,40 @@ fn duration_to_millis(timeout: Duration) -> u32 {
 /// Per-transfer cancellation token for rusb async transfers.
 #[derive(Clone, Debug)]
 pub struct RusbCancelToken {
-    ptr: Arc<AtomicPtr<rusb::ffi::libusb_transfer>>,
-    done: Arc<AtomicBool>,
+    slot: Arc<TransferSlot>,
 }
 
 impl TransferCancel for RusbCancelToken {
     fn cancel(&self) {
-        if self.done.load(Ordering::Acquire) {
+        if self.slot.done.load(Ordering::Acquire) {
             return;
         }
-        let ptr = self.ptr.load(Ordering::Acquire);
+        let ptr = self.slot.ptr.load(Ordering::Acquire);
         if ptr.is_null() {
             return;
         }
-        // Best-effort: if it races with completion, libusb returns NOT_FOUND.
+        // Safe against completion: the TransferSlot keeps the allocation alive
+        // until all token references are dropped.
         let _ = unsafe { rusb::ffi::libusb_cancel_transfer(ptr) };
         interrupt_event_loop();
+    }
+}
+
+fn fail_transfer(
+    state_ptr: *mut TransferState,
+    slot: &TransferSlot,
+    err: UsbError,
+) {
+    let transfer = slot.ptr.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if !transfer.is_null() {
+        unsafe { rusb::ffi::libusb_free_transfer(transfer) };
+    }
+    unsafe {
+        let mut st = Box::from_raw(state_ptr);
+        let buf = std::mem::take(&mut st.buf);
+        if let Some(tx) = st.sender.take() {
+            let _ = tx.send((buf, Err(err)));
+        }
     }
 }
 
@@ -423,28 +458,31 @@ fn submit_async_transfer(
     RusbCancelToken,
 ) {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let ptr_slot = Arc::new(AtomicPtr::new(std::ptr::null_mut()));
-    let done = Arc::new(AtomicBool::new(false));
-    let token = RusbCancelToken {
-        ptr: ptr_slot.clone(),
-        done: done.clone(),
-    };
 
     if dev.disconnected.load(Ordering::Acquire) {
+        let slot = Arc::new(TransferSlot::new(std::ptr::null_mut()));
+        slot.done.store(true, Ordering::Release);
         let _ = tx.send((buf, Err(UsbError::Disconnected)));
-        return (rx, token);
+        return (rx, RusbCancelToken { slot });
     }
 
     ensure_event_loop();
 
     let transfer = unsafe { rusb::ffi::libusb_alloc_transfer(0) };
     if transfer.is_null() {
+        let slot = Arc::new(TransferSlot::new(std::ptr::null_mut()));
+        slot.done.store(true, Ordering::Release);
         let _ = tx.send((
             buf,
             Err(UsbError::Backend("libusb_alloc_transfer failed".into())),
         ));
-        return (rx, token);
+        return (rx, RusbCancelToken { slot });
     }
+
+    let slot = Arc::new(TransferSlot::new(transfer));
+    let token = RusbCancelToken {
+        slot: slot.clone(),
+    };
 
     let len = buf.len();
     let buf_ptr = buf.as_mut_ptr();
@@ -454,24 +492,20 @@ fn submit_async_transfer(
         buf,
         endpoint,
         timeout,
-        ptr_slot: ptr_slot.clone(),
-        done: done.clone(),
+        slot: slot.clone(),
+        _dev: dev.clone(),
     });
-    let state_ptr = Box::into_raw(state) as *mut c_void;
+    let state_ptr = Box::into_raw(state) as *mut TransferState;
 
     let dev_handle = {
         let g = match dev.handle.lock() {
             Ok(g) => g,
             Err(_) => {
-                unsafe {
-                    let mut st = Box::from_raw(state_ptr as *mut TransferState);
-                    let buf = std::mem::take(&mut st.buf);
-                    if let Some(tx) = st.sender.take() {
-                        let _ =
-                            tx.send((buf, Err(UsbError::Backend("device mutex poisoned".into()))));
-                    }
-                    rusb::ffi::libusb_free_transfer(transfer);
-                }
+                fail_transfer(
+                    state_ptr,
+                    &slot,
+                    UsbError::Backend("device mutex poisoned".into()),
+                );
                 return (rx, token);
             }
         };
@@ -479,14 +513,7 @@ fn submit_async_transfer(
             Some(h) => h.as_raw(),
             None => {
                 drop(g);
-                unsafe {
-                    let mut st = Box::from_raw(state_ptr as *mut TransferState);
-                    let buf = std::mem::take(&mut st.buf);
-                    if let Some(tx) = st.sender.take() {
-                        let _ = tx.send((buf, Err(UsbError::Disconnected)));
-                    }
-                    rusb::ffi::libusb_free_transfer(transfer);
-                }
+                fail_transfer(state_ptr, &slot, UsbError::Disconnected);
                 return (rx, token);
             }
         }
@@ -500,36 +527,26 @@ fn submit_async_transfer(
         (*transfer).buffer = buf_ptr;
         (*transfer).length = len as i32;
         (*transfer).callback = transfer_cb;
-        (*transfer).user_data = state_ptr;
+        (*transfer).user_data = state_ptr as *mut c_void;
         (*transfer).num_iso_packets = 0;
     }
 
-    ptr_slot.store(transfer, Ordering::Release);
-
     let rc = unsafe { rusb::ffi::libusb_submit_transfer(transfer) };
     if rc < 0 {
-        ptr_slot.store(std::ptr::null_mut(), Ordering::Release);
-        done.store(true, Ordering::Release);
-        unsafe {
-            let mut st = Box::from_raw(state_ptr as *mut TransferState);
-            let buf = std::mem::take(&mut st.buf);
-            let err = match rc {
-                rusb::ffi::LIBUSB_ERROR_NO_DEVICE => UsbError::Disconnected,
-                rusb::ffi::LIBUSB_ERROR_BUSY => UsbError::Busy(endpoint),
-                rusb::ffi::LIBUSB_ERROR_INVALID_PARAM => {
-                    UsbError::Protocol("invalid transfer parameter".into())
-                }
-                rusb::ffi::LIBUSB_ERROR_PIPE => UsbError::Stall { endpoint },
-                rusb::ffi::LIBUSB_ERROR_NOT_SUPPORTED => {
-                    UsbError::Unsupported("transfer not supported")
-                }
-                _ => UsbError::Backend(format!("libusb_submit_transfer: {rc}")),
-            };
-            if let Some(tx) = st.sender.take() {
-                let _ = tx.send((buf, Err(err)));
+        let err = match rc {
+            rusb::constants::LIBUSB_ERROR_NO_DEVICE => UsbError::Disconnected,
+            rusb::constants::LIBUSB_ERROR_BUSY => UsbError::Busy(endpoint),
+            rusb::constants::LIBUSB_ERROR_INVALID_PARAM => {
+                UsbError::Protocol("invalid transfer parameter".into())
             }
-            rusb::ffi::libusb_free_transfer(transfer);
-        }
+            rusb::constants::LIBUSB_ERROR_PIPE => UsbError::Stall { endpoint },
+            rusb::constants::LIBUSB_ERROR_NOT_SUPPORTED => {
+                UsbError::Unsupported("transfer not supported")
+            }
+            _ => UsbError::Backend(format!("libusb_submit_transfer: {rc}")),
+        };
+        slot.done.store(true, Ordering::Release);
+        fail_transfer(state_ptr, &slot, err);
         return (rx, token);
     }
 
@@ -609,14 +626,24 @@ impl Backend for RusbBackend {
     }
 
     fn watch(&self, filters: Vec<DeviceFilter>) -> Result<Self::Hotplug> {
-        let initial = rusb::devices()
+        let mut known = std::collections::HashMap::new();
+        for d in rusb::devices()
             .map_err(|e| UsbError::Backend(format!("list devices: {e}")))?
             .iter()
-            .filter_map(|d| build_device_info(&d).ok().map(|i| i.id))
+        {
+            if let Ok(info) = build_device_info(&d) {
+                known.insert(info.id.clone(), info);
+            }
+        }
+        let matched = known
+            .iter()
+            .filter(|(_, info)| filters.is_empty() || filters.iter().any(|f| f.matches(info)))
+            .map(|(id, _)| id.clone())
             .collect::<std::collections::HashSet<_>>();
         Ok(RusbHotplugWatch {
             filters,
-            known: initial,
+            known,
+            matched,
             pending: std::collections::VecDeque::new(),
         })
     }
@@ -635,13 +662,6 @@ struct RusbDeviceInner {
 }
 
 impl RusbDeviceInner {
-    fn raw_handle(&self) -> *mut rusb::ffi::libusb_device_handle {
-        let g = self.handle.lock().expect("device mutex poisoned");
-        g.as_ref()
-            .map(|h| h.as_raw())
-            .unwrap_or(std::ptr::null_mut())
-    }
-
     fn with_handle<T>(
         &self,
         f: impl FnOnce(&rusb::DeviceHandle<rusb::GlobalContext>) -> Result<T>,
@@ -655,6 +675,26 @@ impl RusbDeviceInner {
             .map_err(|_| UsbError::Backend("device mutex poisoned".into()))?;
         let h = g.as_ref().ok_or(UsbError::Disconnected)?;
         f(h)
+    }
+}
+
+impl Drop for RusbDeviceInner {
+    fn drop(&mut self) {
+        let handle = match self.handle.get_mut() {
+            Ok(g) => g.take(),
+            Err(e) => e.into_inner().take(),
+        };
+        if let Some(handle) = handle {
+            if is_event_thread() {
+                // Never close a libusb handle from inside the libusb event loop
+                // thread (callbacks); offload the close to a short-lived thread.
+                let _ = thread::Builder::new()
+                    .name("rusb-handle-close".into())
+                    .spawn(move || drop(handle));
+            } else {
+                drop(handle);
+            }
+        }
     }
 }
 
@@ -1014,9 +1054,9 @@ struct PipeInner {
 impl PipeInner {
     fn new(dev: Arc<RusbDeviceInner>, address: u8, kind: TransferKind) -> Self {
         let transfer_type = match kind {
-            TransferKind::Bulk => rusb::ffi::LIBUSB_TRANSFER_TYPE_BULK,
-            TransferKind::Interrupt => rusb::ffi::LIBUSB_TRANSFER_TYPE_INTERRUPT,
-            _ => rusb::ffi::LIBUSB_TRANSFER_TYPE_BULK,
+            TransferKind::Bulk => rusb::constants::LIBUSB_TRANSFER_TYPE_BULK,
+            TransferKind::Interrupt => rusb::constants::LIBUSB_TRANSFER_TYPE_INTERRUPT,
+            _ => rusb::constants::LIBUSB_TRANSFER_TYPE_BULK,
         };
         Self {
             dev,
@@ -1027,7 +1067,7 @@ impl PipeInner {
     }
 
     fn prune_locked(tokens: &mut Vec<RusbCancelToken>) {
-        tokens.retain(|t| !t.done.load(Ordering::Acquire));
+        tokens.retain(|t| !t.slot.done.load(Ordering::Acquire));
     }
 
     fn register(&self, token: RusbCancelToken) {
@@ -1042,6 +1082,12 @@ impl PipeInner {
             t.cancel();
         }
         g.clear();
+    }
+}
+
+impl Drop for PipeInner {
+    fn drop(&mut self) {
+        self.cancel_all();
     }
 }
 
@@ -1102,10 +1148,9 @@ impl Drop for CancelOnDropFuture {
 fn submit_pipe(inner: &Arc<PipeInner>, buf: Vec<u8>, timeout: Duration) -> CancelOnDropFuture {
     if inner.dev.disconnected.load(Ordering::Acquire) {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let token = RusbCancelToken {
-            ptr: Arc::new(AtomicPtr::new(std::ptr::null_mut())),
-            done: Arc::new(AtomicBool::new(true)),
-        };
+        let slot = Arc::new(TransferSlot::new(std::ptr::null_mut()));
+        slot.done.store(true, Ordering::Release);
+        let token = RusbCancelToken { slot };
         let _ = tx.send((buf, Err(UsbError::Disconnected)));
         return CancelOnDropFuture::new(rx, token);
     }
@@ -1158,8 +1203,15 @@ impl_pipe!(
 /// It emits `Arrived`/`Left` events by diffing enumerated device IDs.
 pub struct RusbHotplugWatch {
     filters: Vec<DeviceFilter>,
-    known: std::collections::HashSet<DeviceId>,
+    known: std::collections::HashMap<DeviceId, DeviceInfo>,
+    matched: std::collections::HashSet<DeviceId>,
     pending: std::collections::VecDeque<HotplugEvent>,
+}
+
+impl RusbHotplugWatch {
+    fn matches(&self, info: &DeviceInfo) -> bool {
+        self.filters.is_empty() || self.filters.iter().any(|f| f.matches(info))
+    }
 }
 
 impl std::fmt::Debug for RusbHotplugWatch {
@@ -1167,6 +1219,7 @@ impl std::fmt::Debug for RusbHotplugWatch {
         f.debug_struct("RusbHotplugWatch")
             .field("filters", &self.filters)
             .field("known", &self.known.len())
+            .field("matched", &self.matched.len())
             .finish()
     }
 }
@@ -1209,20 +1262,22 @@ impl HotplugWatch for RusbHotplugWatch {
             };
 
             let mut events = Vec::new();
+            let mut matched = std::collections::HashSet::new();
             for (id, info) in &current {
-                if !self.known.contains(id) {
-                    if self.filters.is_empty() || self.filters.iter().any(|f| f.matches(info)) {
+                if self.matches(info) {
+                    matched.insert(id.clone());
+                    if !self.known.contains_key(id) {
                         events.push(HotplugEvent::Arrived(info.clone()));
                     }
                 }
             }
-            for old in self.known.iter() {
-                if !current.contains_key(old) {
-                    // If filters were specified, we may not know if it matched; emit conservatively.
+            for old in self.known.keys() {
+                if !current.contains_key(old) && self.matched.contains(old) {
                     events.push(HotplugEvent::Left(old.clone()));
                 }
             }
-            self.known = current.into_keys().collect();
+            self.matched = matched;
+            self.known = current;
 
             if !events.is_empty() {
                 for ev in events {
