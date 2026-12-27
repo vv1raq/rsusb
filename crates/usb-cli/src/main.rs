@@ -2,6 +2,26 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use usb_core::{DeviceFilter, Host};
 
+#[cfg(feature = "backend-nusb")]
+type DefaultBackend = usb_core::nusb_backend::NusbBackend;
+#[cfg(all(not(feature = "backend-nusb"), feature = "backend-rusb"))]
+type DefaultBackend = usb_core::rusb_backend::RusbBackend;
+
+fn make_host() -> Result<Host<DefaultBackend>> {
+    #[cfg(feature = "backend-nusb")]
+    {
+        return Ok(Host::new()?);
+    }
+    #[cfg(all(not(feature = "backend-nusb"), feature = "backend-rusb"))]
+    {
+        return Ok(Host::from_backend(
+            usb_core::rusb_backend::RusbBackend::new()?,
+        ));
+    }
+    #[allow(unreachable_code)]
+    Err(anyhow::anyhow!("no usb backend feature enabled"))
+}
+
 mod tree;
 mod tui;
 
@@ -85,7 +105,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::List { vid, pid } => {
-            let host = Host::new()?;
+            let host = make_host()?;
             let mut devices = host.enumerate().await?;
             if let Some(vid) = vid {
                 devices.retain(|d| d.vid == vid);
@@ -105,7 +125,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Tree { vid, pid } => {
-            let host = Host::new()?;
+            let host = make_host()?;
             let mut devices = host.enumerate().await?;
             if let Some(vid) = vid {
                 devices.retain(|d| d.vid == vid);
@@ -122,7 +142,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Watch { vid, pid } => {
-            let host = Host::new()?;
+            let host = make_host()?;
             let filter = DeviceFilter {
                 vid,
                 pid,
@@ -157,7 +177,7 @@ async fn main() -> Result<()> {
             print_control_decode(&name, value, index, length);
         }
         Command::StlinkInfo => {
-            let host = Host::new()?;
+            let host = make_host()?;
             let st = usb_drivers::stlink::StLink::open_first(&host).await?;
             let ver = st.get_version().await?;
             let mode = st.current_mode().await?;
@@ -200,7 +220,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::SaleaeInfo => {
-            let host = Host::new()?;
+            let host = make_host()?;
             let logic = usb_drivers::saleae::Logic::open_first(&host).await?;
             let fw = logic.get_firmware_version().await.ok();
             let revid = logic.get_revid().await.ok();

@@ -62,6 +62,9 @@ pub trait DeviceHandle: Send + Sync + Clone + 'static {
         data: &[u8],
         timeout: Duration,
     ) -> impl Future<Output = Result<usize>> + Send;
+
+    /// Reset the device (platform/backend-dependent).
+    fn reset_device(&self) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// A claimed interface handle.

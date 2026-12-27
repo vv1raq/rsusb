@@ -362,6 +362,16 @@ impl DeviceHandle for MockDeviceHandle {
         st.control_out_log.push((setup, data.to_vec()));
         Ok(data.len())
     }
+
+    async fn reset_device(&self) -> Result<()> {
+        let mut st = self.inner.lock().expect("mock mutex poisoned");
+        if st.shared.is_disconnected() {
+            return Err(UsbError::Disconnected);
+        }
+        st.active_config = 0;
+        st.shared.disconnect();
+        Ok(())
+    }
 }
 
 /// Open mock interface handle.

@@ -45,7 +45,7 @@ rsusb/
 
 | Crate | Responsibility | Key deps |
 |---|---|---|
-| `usb-core` | Backend abstraction, typestate device/interface/endpoint, control builder, hotplug, isochronous API, errors | `nusb` (opt), `rusb` (opt), `tokio` (opt), `futures-core`, `thiserror`, `bytes` |
+| `usb-core` | Backend abstraction, typestate device/interface/endpoint, control builder, hotplug, isochronous API, errors, device reset | `nusb` (opt, primary production backend), `rusb` (opt, legacy libusb compatibility backend), `tokio` (opt), `futures-core`, `thiserror`, `bytes` |
 | `usb-drivers` | FTDI, CH34x (CH340/341/342/343), ST-Link, Saleae Logic/Logic16/Logic Pro drivers | `usb-core` |
 | `usb-cli` | `list`/`tree`/`watch`/`decode-control`/`tui` | `clap`, `ratatui`, `crossterm`, `usb-core` |
 
@@ -54,8 +54,8 @@ rsusb/
 | Feature | Default | Meaning |
 |---|---:|---|
 | `rt-tokio` | yes | Tokio integration (required by all async backends and `test-util`) |
-| `backend-nusb` | no (on in CLI) | Pure-Rust `nusb` backend (implies `rt-tokio`) |
-| `backend-rusb` | no | libusb backend via `rusb` (implies `rt-tokio`) |
+| `backend-nusb` | no (enabled in CLI by default) | Pure-Rust `nusb` backend, primary production path for Windows/Linux/macOS (implies `rt-tokio`) |
+| `backend-rusb` | no | Legacy libusb compatibility backend via `rusb` (implies `rt-tokio`) |
 | `iso` | no | Compatibility feature flag (isochronous API is available in `usb-core`; backend ISO queue support depends on backend) |
 | `test-util` | no | Mock backend for unit/integration tests (implies `rt-tokio`) |
 
@@ -454,8 +454,8 @@ Standard GET_DESCRIPTOR (device)
 
 - **Hotplug races**: hotplug emits `DeviceId` snapshots; open uses the backend key. Drivers must handle `UsbError::Disconnected` on any in-flight transfer. The mock/backend contract requires pending futures to resolve on disconnect (no hangs).
 - **Cancellation**: dropping a transfer future requests backend cancellation (`cancel_all`/per-transfer). Interface drop releases the claim and cancels in-flight transfers. No async Drop; release is best-effort/non-blocking.
-- **Isochronous**: fixed-layout `IsoInBuffer`/`IsoOutBuffer` (packets + contiguous data) for zero-realloc resubmission. Backend ISO traits expose submit/cancel; `Endpoint` provides typed ISO submit and `IsoInStream` ring resubmission with configurable missed-packet policy (`Report` / `FailStream`). Per-packet status distinguishes `Ok` / `Missed` / `TransactionError` / `Cancelled`. Platform note: real ISO queues depend on backend support (nusb 0.2.x currently reports `Unsupported`; mock backend is fully implemented for tests).
-- **Cross-platform**: nusb abstracts OS backends; Linux needs udev rules, Windows may need WinUSB for generic devices (CH340 often uses vendor driver; FTDI via WinUSB/libusb driver), macOS uses IOUSBHost. Hotplug is exposed as a stream; unsupported backends return `UsbError::Unsupported`.
+- **Isochronous**: fixed-layout `IsoInBuffer`/`IsoOutBuffer` (packets + contiguous data) for zero-realloc resubmission. Backend ISO traits expose submit/cancel; `Endpoint` provides typed ISO submit and `IsoInStream` ring resubmission with configurable missed-packet policy (`Report` / `FailStream`). Per-packet status distinguishes `Ok` / `Missed` / `TransactionError` / `Cancelled`. Platform note: real ISO queues depend on backend support (nusb 0.2.x currently reports `Unsupported`; rusb backend is legacy/experimental for ISO; mock backend is fully implemented for tests).
+- **Cross-platform**: `nusb` is the primary pure-Rust backend (no libusb). Linux needs udev rules/caps, Windows uses WinUSB/WinUSB-compatible access for generic devices (CH340 often uses vendor driver; FTDI via WinUSB/libusb driver), macOS uses IOUSBHost. `rusb` remains available as an optional legacy libusb compatibility backend. Hotplug is exposed as a stream; unsupported backends return `UsbError::Unsupported`.
 - **Safety**: `#![forbid(unsafe_code)]` in core/drivers. Any unavoidable unsafe in a future backend adapter must be isolated in a small module with invariants documented and fuzzed.
 
 ## Implementation plan
@@ -463,14 +463,14 @@ Standard GET_DESCRIPTOR (device)
 | Phase | Scope | Complexity | Notes |
 |---|---|---:|---|
 | 1. Core types | error, descriptors, control builder, typestate device/interface/endpoint, mock backend | M | Foundation; compile-time safety tests |
-| 2. nusb backend | enumerate/open/control/bulk/interrupt/hotplug mapping, cancellation | L | Platform quirks (WinUSB, macOS permissions), string descriptors |
+| 2. nusb backend | enumerate/open/control/bulk/interrupt/hotplug/reset mapping, cancellation, hotplug | L | Primary production backend (no libusb). Platform quirks (WinUSB, macOS permissions), ISO queues pending upstream nusb support |
 | 3. Hotplug robustness | disconnect race tests, in-flight cancel on remove, id stability | M | Needs real-device soak tests |
 | 4. CH340 driver | handshake, baud/LCR encoding variants, read/write API, example | M | Baud formula differs by CH340G/N/K/E |
 | 5. FTDI driver | UART + MPSSE, modem/flow/latency control, status-byte stripping, multi-port FT2232/4232 (mock-tested) | M/L | Chip-type baud base differences handled (H-series + legacy) |
 | 6. ST-Link | V2/V2-1/V3 USB transport (OpenOCD-compatible APIv2/v3), version/mode/voltage, SWD/JTAG debug, DP/AP/DHCSR, bulk mem + SWO primitives (mock-tested) | L | Missing full flash algorithms, JTAG scan chain, and hardware validation matrix |
 | 7. Saleae | Logic 8 (FX2/fx2lafw) + Logic 16 + Logic Pro 16 drivers (capture/config/status, endpoint autodetect, mock-tested) | M/L | FPGA/FX3 firmware images are supplied by caller (not bundled) |
 | 8. CLI/TUI | list/tree/watch/json, control decode, TUI polish | S/M | Scriptable first |
-| 9. Isochronous | core ISO traits/buffers, endpoint API, ring resubmission, missed-packet policy | L | Core+mock done; nusb 0.2.x lacks ISO queue API (returns `Unsupported`), rusb ISO pending |
+| 9. Isochronous | core ISO traits/buffers, endpoint API, ring resubmission, missed-packet policy | L | Core+mock done; nusb 0.2.x lacks ISO queue API (returns `Unsupported`), rusb ISO is legacy/experimental |
 | 10. CI/docs/release | clippy/fmt/doc tests, examples, semver policy | S | Doc warnings as errors |
 
 ## Development

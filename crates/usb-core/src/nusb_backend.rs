@@ -663,6 +663,13 @@ impl DeviceHandle for NusbDeviceHandle {
                 .await
         }
     }
+
+    async fn reset_device(&self) -> Result<()> {
+        self.ensure_connected()?;
+        self.inner.dev.reset().await.map_err(map_nusb_error)?;
+        self.mark_disconnected();
+        Ok(())
+    }
 }
 
 struct NusbInterfaceInner {

@@ -143,6 +143,13 @@ impl<B: Backend> UsbDevice<B, state::Open> {
     pub fn control(&self) -> ControlPipe<'_, B> {
         ControlPipe::new(self.handle.as_ref(), Duration::from_secs(1))
     }
+
+    /// Reset the device.
+    ///
+    /// This is backend/platform-dependent and may invalidate the current handle.
+    pub async fn reset(&self) -> Result<()> {
+        self.handle.reset_device().await
+    }
 }
 
 impl<B: Backend> UsbDevice<B, state::Active> {
@@ -164,6 +171,13 @@ impl<B: Backend> UsbDevice<B, state::Active> {
     /// EP0 control pipe.
     pub fn control(&self) -> ControlPipe<'_, B> {
         ControlPipe::new(self.handle.as_ref(), Duration::from_secs(1))
+    }
+
+    /// Reset the device.
+    ///
+    /// This is backend/platform-dependent and may invalidate the current handle.
+    pub async fn reset(&self) -> Result<()> {
+        self.handle.reset_device().await
     }
 
     /// Claim an interface by number (dynamic).

@@ -1,8 +1,9 @@
 //! Async, cross-platform, typestate-driven USB core.
 //!
 //! The public API is backend-agnostic. Enable a backend feature to use it:
-//! `backend-nusb` (pure Rust, async) or `backend-rusb` (libusb via `rusb`).
-//! The default features only enable the Tokio runtime support and no backend.
+//! `backend-nusb` (pure Rust, async, primary production backend) or
+//! `backend-rusb` (legacy libusb compatibility backend via `rusb`).
+//! The default features only enable Tokio runtime support and no backend.
 //!
 //! # Design
 //! - **Typestate**: device/interface/endpoint states are encoded in types.

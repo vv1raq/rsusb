@@ -853,6 +853,19 @@ impl DeviceHandle for RusbDeviceHandle {
         .await
         .map_err(|e| UsbError::Backend(format!("control_out task join: {e}")))?
     }
+
+    async fn reset_device(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            inner.with_handle(|h| {
+                h.reset().map_err(map_rusb_err)?;
+                inner.disconnected.store(true, Ordering::Release);
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| UsbError::Backend(format!("reset_device task join: {e}")))?
+    }
 }
 /* -------------------------------------------------------------------------- */
 /* Interface                                                                  */

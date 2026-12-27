@@ -15,8 +15,13 @@ categories = ["command-line-utilities", "hardware-support"]
 name = "usb-cli"
 path = "src/main.rs"
 
+[features]
+default = ["backend-nusb"]
+backend-nusb = ["usb-core/backend-nusb"]
+backend-rusb = ["usb-core/backend-rusb"]
+
 [dependencies]
-usb-core = { workspace = true, features = ["backend-nusb", "rt-tokio"] }
+usb-core = { workspace = true, features = ["rt-tokio"] }
 usb-drivers = { workspace = true, features = ["stlink", "saleae", "ch34x", "ftdi"] }
 clap.workspace = true
 ratatui.workspace = true
