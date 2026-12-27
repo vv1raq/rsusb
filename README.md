@@ -25,7 +25,7 @@ rsusb/
 
 | Crate | Responsibility | Key deps |
 |---|---|---|
-| `usb-core` | Backend abstraction, typestate device/interface/endpoint, control builder, hotplug, iso buffers, errors | `nusb` (opt), `rusb` (opt), `tokio`/`smol` (opt), `futures-core`, `thiserror`, `bytes` |
+| `usb-core` | Backend abstraction, typestate device/interface/endpoint, control builder, hotplug, isochronous API, errors | `nusb` (opt), `rusb` (opt), `tokio`/`smol` (opt), `futures-core`, `thiserror`, `bytes` |
 | `usb-drivers` | FTDI, CH34x (CH340/341/342/343), ST-Link, Saleae Logic/Logic16/Logic Pro drivers | `usb-core` |
 | `usb-cli` | `list`/`tree`/`watch`/`decode-control`/`tui` | `clap`, `ratatui`, `crossterm`, `usb-core` |
 
@@ -37,7 +37,7 @@ rsusb/
 | `rt-smol` | no | smol runtime integration (runtime-agnostic core; adapter) |
 | `backend-nusb` | no (on in CLI) | Pure-Rust `nusb` backend |
 | `backend-rusb` | no | libusb backend via `rusb` (blocking pool + cancel) |
-| `iso` | no | Isochronous buffer/stream API |
+| `iso` | no | Compatibility feature flag (isochronous API is available in `usb-core`; backend ISO queue support depends on backend) |
 | `test-util` | no | Mock backend for unit/integration tests |
 
 ## Key types and traits (core)
@@ -432,7 +432,7 @@ Standard GET_DESCRIPTOR (device)
 
 - **Hotplug races**: hotplug emits `DeviceId` snapshots; open uses the backend key. Drivers must handle `UsbError::Disconnected` on any in-flight transfer. The mock/backend contract requires pending futures to resolve on disconnect (no hangs).
 - **Cancellation**: dropping a transfer future requests backend cancellation (`cancel_all`/per-transfer). Interface drop releases the claim and cancels in-flight transfers. No async Drop; release is best-effort/non-blocking.
-- **Isochronous**: fixed-layout `IsoInBuffer` (packets + contiguous data) so buffers can be resubmitted without realloc. Per-packet status distinguishes `Missed` vs `TransactionError`; callers decide retry/restart policy.
+- **Isochronous**: fixed-layout `IsoInBuffer`/`IsoOutBuffer` (packets + contiguous data) for zero-realloc resubmission. Backend ISO traits expose submit/cancel; `Endpoint` provides typed ISO submit and `IsoInStream` ring resubmission with configurable missed-packet policy (`Report` / `FailStream`). Per-packet status distinguishes `Ok` / `Missed` / `TransactionError` / `Cancelled`. Platform note: real ISO queues depend on backend support (nusb 0.2.x currently reports `Unsupported`; mock backend is fully implemented for tests).
 - **Cross-platform**: nusb abstracts OS backends; Linux needs udev rules, Windows may need WinUSB for generic devices (CH340 often uses vendor driver; FTDI via WinUSB/libusb driver), macOS uses IOUSBHost. Hotplug is exposed as a stream; unsupported backends return `UsbError::Unsupported`.
 - **Safety**: `#![forbid(unsafe_code)]` in core/drivers. Any unavoidable unsafe in a future backend adapter must be isolated in a small module with invariants documented and fuzzed.
 
@@ -448,7 +448,7 @@ Standard GET_DESCRIPTOR (device)
 | 6. ST-Link | V2/V2-1/V3 USB transport, mode/voltage/version, SWD/JTAG enter, DP/AP + bulk mem + SWO primitives (mock-tested) | L | Missing full JTAG/flash/ITM stack and hardware validation matrix |
 | 7. Saleae | Logic 8 (FX2/fx2lafw) + Logic 16 + Logic Pro 16 drivers (capture/config/status, endpoint autodetect, mock-tested) | M/L | FPGA/FX3 firmware images are supplied by caller (not bundled) |
 | 8. CLI/TUI | list/tree/watch/json, control decode, TUI polish | S/M | Scriptable first |
-| 9. Isochronous | nusb/platform iso queues, buffer ring, missed-packet policy | L | Most platform-specific part |
+| 9. Isochronous | core ISO traits/buffers, endpoint API, ring resubmission, missed-packet policy | L | Core+mock done; nusb 0.2.x lacks ISO queue API (returns `Unsupported`), rusb ISO pending |
 | 10. CI/docs/release | clippy/fmt/doc tests, examples, semver policy | S | Doc warnings as errors |
 
 ## Development
