@@ -342,6 +342,283 @@ pub struct JtagConnectInfo {
     pub idcodes: Vec<u32>,
 }
 
+/// JTAG TAP controller states (IEEE 1149.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapState {
+    /// Test-Logic-Reset.
+    Reset,
+    /// Run-Test/Idle.
+    Idle,
+    /// Select-DR-Scan.
+    SelectDr,
+    /// Capture-DR.
+    CaptureDr,
+    /// Shift-DR.
+    ShiftDr,
+    /// Exit1-DR.
+    Exit1Dr,
+    /// Pause-DR.
+    PauseDr,
+    /// Exit2-DR.
+    Exit2Dr,
+    /// Update-DR.
+    UpdateDr,
+    /// Select-IR-Scan.
+    SelectIr,
+    /// Capture-IR.
+    CaptureIr,
+    /// Shift-IR.
+    ShiftIr,
+    /// Exit1-IR.
+    Exit1Ir,
+    /// Pause-IR.
+    PauseIr,
+    /// Exit2-IR.
+    Exit2Ir,
+    /// Update-IR.
+    UpdateIr,
+}
+
+impl TapState {
+    /// Transition on TMS=0.
+    pub fn on_tms0(self) -> Self {
+        match self {
+            Self::Reset => Self::Idle,
+            Self::Idle => Self::Idle,
+            Self::SelectDr => Self::CaptureDr,
+            Self::CaptureDr => Self::ShiftDr,
+            Self::ShiftDr => Self::ShiftDr,
+            Self::Exit1Dr => Self::PauseDr,
+            Self::PauseDr => Self::PauseDr,
+            Self::Exit2Dr => Self::ShiftDr,
+            Self::UpdateDr => Self::Idle,
+            Self::SelectIr => Self::CaptureIr,
+            Self::CaptureIr => Self::ShiftIr,
+            Self::ShiftIr => Self::ShiftIr,
+            Self::Exit1Ir => Self::PauseIr,
+            Self::PauseIr => Self::PauseIr,
+            Self::Exit2Ir => Self::ShiftIr,
+            Self::UpdateIr => Self::Idle,
+        }
+    }
+
+    /// Transition on TMS=1.
+    pub fn on_tms1(self) -> Self {
+        match self {
+            Self::Reset => Self::Reset,
+            Self::Idle => Self::SelectDr,
+            Self::SelectDr => Self::SelectIr,
+            Self::CaptureDr => Self::Exit1Dr,
+            Self::ShiftDr => Self::Exit1Dr,
+            Self::Exit1Dr => Self::UpdateDr,
+            Self::PauseDr => Self::Exit2Dr,
+            Self::Exit2Dr => Self::UpdateDr,
+            Self::UpdateDr => Self::SelectDr,
+            Self::SelectIr => Self::Reset,
+            Self::CaptureIr => Self::Exit1Ir,
+            Self::ShiftIr => Self::Exit1Ir,
+            Self::Exit1Ir => Self::UpdateIr,
+            Self::PauseIr => Self::Exit2Ir,
+            Self::Exit2Ir => Self::UpdateIr,
+            Self::UpdateIr => Self::SelectDr,
+        }
+    }
+
+    fn shortest_path(self, target: Self) -> Vec<bool> {
+        if self == target {
+            return Vec::new();
+        }
+        // BFS over 16-state graph.
+        use std::collections::{HashMap, VecDeque};
+        let mut q = VecDeque::new();
+        let mut prev: HashMap<u8, (u8, bool)> = HashMap::new();
+        let mut seen = [false; 16];
+        let start = self as u8;
+        let goal = target as u8;
+        q.push_back(start);
+        seen[start as usize] = true;
+        while let Some(cur) = q.pop_front() {
+            if cur == goal {
+                break;
+            }
+            let state = Self::from_u8(cur);
+            for (tms, next) in [(false, state.on_tms0()), (true, state.on_tms1())] {
+                let n = next as u8;
+                if !seen[n as usize] {
+                    seen[n as usize] = true;
+                    prev.insert(n, (cur, tms));
+                    q.push_back(n);
+                }
+            }
+        }
+        if start != goal && !prev.contains_key(&goal) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut cur = goal;
+        while cur != start {
+            let (p, tms) = prev[&cur];
+            out.push(tms);
+            cur = p;
+        }
+        out.reverse();
+        out
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Reset,
+            1 => Self::Idle,
+            2 => Self::SelectDr,
+            3 => Self::CaptureDr,
+            4 => Self::ShiftDr,
+            5 => Self::Exit1Dr,
+            6 => Self::PauseDr,
+            7 => Self::Exit2Dr,
+            8 => Self::UpdateDr,
+            9 => Self::SelectIr,
+            10 => Self::CaptureIr,
+            11 => Self::ShiftIr,
+            12 => Self::Exit1Ir,
+            13 => Self::PauseIr,
+            14 => Self::Exit2Ir,
+            _ => Self::UpdateIr,
+        }
+    }
+}
+
+/// JTAG scan register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JtagReg {
+    /// Instruction register.
+    Ir,
+    /// Data register.
+    Dr,
+}
+
+/// One JTAG scan operation (IR/DR shift script element).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JtagScanOp {
+    /// Register to scan.
+    pub reg: JtagReg,
+    /// Bits to shift out (LSB first).
+    pub tdi: Vec<u8>,
+    /// Number of bits to shift.
+    pub bit_count: usize,
+    /// Capture TDO bits.
+    pub capture_tdo: bool,
+    /// End state after scan.
+    pub end_state: TapState,
+}
+
+/// JTAG script (ordered scan operations).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JtagScript {
+    /// Operations in execution order.
+    pub ops: Vec<JtagScanOp>,
+}
+
+impl JtagScript {
+    /// Append an IR scan.
+    pub fn ir_scan(mut self, ir: u32, bit_count: usize, capture_tdo: bool) -> Self {
+        self.ops.push(JtagScanOp {
+            reg: JtagReg::Ir,
+            tdi: ir.to_le_bytes().to_vec(),
+            bit_count,
+            capture_tdo,
+            end_state: TapState::Idle,
+        });
+        self
+    }
+
+    /// Append a DR scan.
+    pub fn dr_scan_bytes(
+        mut self,
+        tdi: Vec<u8>,
+        bit_count: usize,
+        capture_tdo: bool,
+        end_state: TapState,
+    ) -> Self {
+        self.ops.push(JtagScanOp {
+            reg: JtagReg::Dr,
+            tdi,
+            bit_count,
+            capture_tdo,
+            end_state,
+        });
+        self
+    }
+}
+
+/// JTAG chain device description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JtagTap {
+    /// IR length in bits.
+    pub ir_len: u8,
+    /// Optional expected IDCODE.
+    pub expected_idcode: Option<u32>,
+}
+
+/// JTAG scan-chain description.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JtagChain {
+    /// TAPs in chain order (TDI -> first TAP ... last TAP -> TDO).
+    pub taps: Vec<JtagTap>,
+}
+
+impl JtagChain {
+    /// Build a chain from IR lengths.
+    pub fn from_ir_lens(ir_lens: &[u8]) -> Self {
+        Self {
+            taps: ir_lens
+                .iter()
+                .copied()
+                .map(|ir_len| JtagTap {
+                    ir_len,
+                    expected_idcode: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Total IR length.
+    pub fn total_ir_len(&self) -> usize {
+        self.taps.iter().map(|t| t.ir_len as usize).sum()
+    }
+}
+
+/// Target-specific reset/halt sequencing profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetProfile {
+    /// ARM Cortex-M (DHCSR/AIRCR based).
+    CortexM,
+    /// Generic ARM core (best-effort halt/reset via debug registers).
+    GenericArm,
+    /// Generic target (only probe reset/enter-debug actions).
+    Generic,
+}
+
+/// Reset/halt sequencing request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResetHaltSequence {
+    /// Target profile.
+    pub profile: TargetProfile,
+    /// Probe reset action.
+    pub reset: ResetPolicy,
+    /// Assert halt after reset when supported.
+    pub halt_after_reset: bool,
+}
+
+impl Default for ResetHaltSequence {
+    fn default() -> Self {
+        Self {
+            profile: TargetProfile::CortexM,
+            reset: ResetPolicy::None,
+            halt_after_reset: false,
+        }
+    }
+}
+
 /// Parsed ST-Link version (from GET_VERSION / GET_VERSION_EX responses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StLinkVersion {
@@ -1523,6 +1800,106 @@ impl<B: Backend> StLink<B> {
     /// Scan JTAG IDCODEs (alias for [`Self::jtag_read_idcodes`]).
     pub async fn scan_jtag_chain(&self) -> std::result::Result<Vec<u32>, StLinkError> {
         self.jtag_read_idcodes().await
+    }
+
+    /// Compute a TMS path between TAP states (IEEE 1149.1 state machine).
+    pub fn jtag_tms_path(from: TapState, to: TapState) -> Vec<bool> {
+        from.shortest_path(to)
+    }
+
+    /// Execute a target reset/halt sequence.
+    ///
+    /// This applies a probe reset policy and then optional halt behavior based on
+    /// `profile`. Cortex-M uses DHCSR/AIRCR; generic profiles use only probe-level
+    /// actions plus best-effort halt.
+    pub async fn apply_reset_halt_sequence(
+        &self,
+        seq: ResetHaltSequence,
+    ) -> std::result::Result<(), StLinkError> {
+        match seq.profile {
+            TargetProfile::CortexM => {
+                match seq.reset {
+                    ResetPolicy::None => {}
+                    ResetPolicy::Software => self.software_reset().await?,
+                    ResetPolicy::Hardware => self.reset_target().await?,
+                    ResetPolicy::Halt => self.halt().await?,
+                    ResetPolicy::HardwareThenHalt => {
+                        self.reset_target().await?;
+                        if seq.halt_after_reset {
+                            self.halt().await?;
+                        }
+                        return Ok(());
+                    }
+                }
+                if seq.halt_after_reset {
+                    self.halt().await?;
+                }
+                Ok(())
+            }
+            TargetProfile::GenericArm | TargetProfile::Generic => {
+                self.apply_reset_policy(seq.reset).await?;
+                if seq.halt_after_reset {
+                    // Best-effort: halt works for Cortex-M style cores; other cores
+                    // may reject this debug register access.
+                    let _ = self.halt().await;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Validate a JTAG IR/DR script against a known chain.
+    pub fn validate_jtag_script(
+        chain: &JtagChain,
+        script: &JtagScript,
+    ) -> std::result::Result<(), StLinkError> {
+        let total_ir = chain.total_ir_len();
+        if total_ir == 0 && !chain.taps.is_empty() {
+            return Err(StLinkError::Protocol("JTAG chain has zero-length IR"));
+        }
+        for op in &script.ops {
+            if op.bit_count == 0 {
+                return Err(StLinkError::Protocol("JTAG scan bit_count must be > 0"));
+            }
+            let needed = op.bit_count.div_ceil(8);
+            if op.tdi.len() < needed {
+                return Err(StLinkError::Protocol("JTAG scan TDI buffer too small"));
+            }
+            if matches!(op.reg, JtagReg::Ir) && !chain.taps.is_empty() && op.bit_count != total_ir {
+                return Err(StLinkError::Protocol(
+                    "IR scan bit_count must match chain total IR length",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute a JTAG script (state-machine validated).
+    ///
+    /// This transport currently exposes JTAG enter/IDCODE scan but does not
+    /// expose raw ST-Link JTAG bit-shift commands for arbitrary IR/DR scripting.
+    /// The script is validated and TAP transitions are computed; execution of raw
+    /// shifts returns `Unsupported` until raw JTAG command support is added.
+    pub async fn execute_jtag_script(
+        &self,
+        chain: &JtagChain,
+        script: &JtagScript,
+        tap_state: TapState,
+    ) -> std::result::Result<TapState, StLinkError> {
+        Self::validate_jtag_script(chain, script)?;
+        if let Some(op) = script.ops.first() {
+            let shift_state = match op.reg {
+                JtagReg::Ir => TapState::ShiftIr,
+                JtagReg::Dr => TapState::ShiftDr,
+            };
+            let _path = tap_state.shortest_path(shift_state);
+            let _ = op.end_state;
+            // Raw bit-shift transport is not implemented in this driver yet.
+            return Err(StLinkError::Protocol(
+                "raw JTAG IR/DR scripting is not supported by this ST-Link transport; use scan_jtag_chain/connect_jtag or extend with raw JTAG commands",
+            ));
+        }
+        Ok(tap_state)
     }
 
     async fn get_com_freq(
@@ -3051,5 +3428,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(info.idcodes, vec![0x4100_BA41]);
+    }
+    #[test]
+    fn jtag_tap_state_machine_paths() {
+        let path = StLink::<MockBackend>::jtag_tms_path(TapState::Reset, TapState::ShiftIr);
+        assert_eq!(path, vec![false, true, true, false, false]);
+        let path = StLink::<MockBackend>::jtag_tms_path(TapState::ShiftDr, TapState::Idle);
+        assert_eq!(path, vec![true, true, false]);
+    }
+
+    #[test]
+    fn jtag_script_validation() {
+        let chain = JtagChain::from_ir_lens(&[4, 5]);
+        let script = JtagScript::default().ir_scan(0x00, 9, true).dr_scan_bytes(
+            vec![0x00, 0x00, 0x00, 0x00],
+            32,
+            true,
+            TapState::Idle,
+        );
+        StLink::<MockBackend>::validate_jtag_script(&chain, &script).unwrap();
+        let bad = JtagScript::default().ir_scan(0x00, 4, false);
+        assert!(StLink::<MockBackend>::validate_jtag_script(&chain, &bad).is_err());
+    }
+
+    #[tokio::test]
+    async fn reset_halt_sequence_cortex_m_halt() {
+        let (backend, id) = build_stlink_v2();
+        let host = Host::from_backend(backend);
+        let st = StLink::open_id(&host, &id).await.unwrap();
+        st.ep_in.mock_pipe().push(vec![0x80]); // halt write_debug_reg status
+        st.apply_reset_halt_sequence(ResetHaltSequence {
+            profile: TargetProfile::CortexM,
+            reset: ResetPolicy::Halt,
+            halt_after_reset: false,
+        })
+        .await
+        .unwrap();
+        let writes = st.ep_out.mock_pipe().writes();
+        assert_eq!(writes[0][1], DEBUG_APIV2_WRITEDEBUGREG);
+        assert_eq!(&writes[0][2..6], &DCB_DHCSR.to_le_bytes());
     }
 }
